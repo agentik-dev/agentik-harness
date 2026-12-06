@@ -26,13 +26,18 @@ DEFAULT_ROW_CODE_PATTERN = (
 )
 
 
-def discover_vocabulary(start_dir):
+def _auto_vocab_disabled(env=None):
+    env = os.environ if env is None else env
+    for key in ("AGENTIK_NO_AUTO_VOCAB", "RESPEAK_NO_AUTO_VOCAB"):
+        val = (env.get(key) or "").strip().lower()
+        if val and val not in ("0", "false", "no", "off"):
+            return True
+    return False
+
+
+def discover_vocabulary(start_dir, env=None):
     """Find `.agentik/vocabulary.yaml` at or above `start_dir` (including tree folder)."""
-    if (
-        not start_dir
-        or os.environ.get("AGENTIK_NO_AUTO_VOCAB") == "1"
-        or os.environ.get("RESPEAK_NO_AUTO_VOCAB") == "1"
-    ):
+    if not start_dir or _auto_vocab_disabled(env):
         return None
     cur = os.path.abspath(start_dir)
     if os.path.isfile(cur):

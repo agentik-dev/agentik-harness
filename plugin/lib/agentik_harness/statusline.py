@@ -144,6 +144,7 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
         "last_notified_mark": prev.get("last_notified_mark", "OK"),
         "last_notified_band": prev.get("last_notified_band", "steady"),
         "band": band_info.get("band", "steady"),
+        "quota_bucket": band_info.get("bucket", "gemini"),
         "used_5h": band_info.get("used_5h"),
         "used_7d": band_info.get("used_7d"),
         "reset_5h": band_info.get("reset_5h"),
@@ -220,10 +221,15 @@ def render_statusline(payload, color=True, env=None, now=None):
         _cache_usage_doc(raw_usage, env=env)
     else:
         raw_usage, _ = read_agy_usage(refresh=False, ttl_seconds=600, env=env, now=now)
-    band_info = classify_band(raw_usage, prefs=prefs, now=now)
 
     model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
-    model_label = str(model_obj.get("display_name") or model_obj.get("id") or "auto")
+    model_id = str(model_obj.get("id") or "")
+    model_display = str(model_obj.get("display_name") or "")
+    raw_model_str = str(payload.get("model")) if isinstance(payload.get("model"), str) else ""
+    model_label = model_display or model_id or raw_model_str or "auto"
+    band_info = classify_band(
+        raw_usage, prefs=prefs, now=now, model=(model_id or model_label)
+    )
     cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
     _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=env)
 
@@ -246,12 +252,27 @@ def render_statusline(payload, color=True, env=None, now=None):
     pct_i = int(round(ratio * 100))
     bar_str = _bar(ratio, width=8)
 
+    width = int(payload.get("terminal_width") or 0)
+    buckets = band_info.get("buckets") or {}
     if band_info.get("source_available"):
         u5 = int(round((band_info.get("used_5h") or 0.0) * 100))
         uw = int(round((band_info.get("used_7d") or 0.0) * 100))
         rst = band_info.get("reset_5h_in") or ""
         rst_part = (", %s" % rst) if rst else ""
-        quota_txt = "%s (5h %d%% · wk %d%%%s)" % (bname, u5, uw, rst_part)
+        if "gemini" in buckets and "claude" in buckets:
+            act = band_info.get("bucket") if band_info.get("bucket") in ("claude", "gemini") else "gemini"
+            other = "gemini" if act == "claude" else "claude"
+            other_uw = int(round((buckets[other].get("used_7d") or 0.0) * 100))
+            if width == 0 or width >= 135:
+                quota_txt = "%s (%s 5h %d%% · wk %d%% · %s wk %d%%%s)" % (
+                    bname, act, u5, uw, other, other_uw, rst_part
+                )
+            else:
+                quota_txt = "%s (%s 5h %d%% · wk %d%%%s)" % (
+                    bname, act, u5, uw, rst_part
+                )
+        else:
+            quota_txt = "%s (5h %d%% · wk %d%%%s)" % (bname, u5, uw, rst_part)
     else:
         quota_txt = bname
 
@@ -284,7 +305,6 @@ def render_statusline(payload, color=True, env=None, now=None):
     if open_q:
         parts.append("decisions %d open" % open_q)
 
-    width = int(payload.get("terminal_width") or 0)
     if 0 < width < 110 and len(parts) > 5:
         # Drop model name first on narrow terminals so ctx + quota always fit.
         parts.pop(3)

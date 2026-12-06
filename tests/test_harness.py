@@ -11,9 +11,11 @@ from unittest import mock
 
 from agentik_harness import VERSION
 from agentik_harness.band import (
+    bucket_for_model,
     classify_band,
     collect_band_snapshot,
     format_band_markdown,
+    read_meter,
     state_dir,
 )
 from agentik_harness.cli import main as cli_main
@@ -231,6 +233,107 @@ class BandAndMeterTest(HarnessBase):
         )
         self.assertEqual(snap_rs["context"]["mark"], "RESPAWN")
 
+    def test_claude_3p_and_gemini_bucket_routing_and_cli_model_flag(self):
+        self.assertEqual(bucket_for_model("Claude Opus 5.5 (Medium)"), "claude")
+        self.assertEqual(bucket_for_model("claude-opus-5-5-high"), "claude")
+        self.assertEqual(
+            bucket_for_model({"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"}),
+            "claude",
+        )
+        self.assertEqual(bucket_for_model("gpt-4o"), "claude")
+        self.assertEqual(bucket_for_model("o3-mini"), "claude")
+        self.assertEqual(bucket_for_model("o1"), "claude")
+        self.assertEqual(bucket_for_model("gemini-4-carbon-high"), "gemini")
+        self.assertEqual(bucket_for_model("Gemini 4 Carbon (High)"), "gemini")
+        self.assertEqual(bucket_for_model("pro"), "gemini")
+        self.assertEqual(bucket_for_model("repo1"), "gemini")
+        self.assertEqual(bucket_for_model(None), "gemini")
+
+        now_ep = 1796533200.0
+        dual_usage = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "remaining_fraction": 0.0,
+                                    "reset_time": "2026-12-06T09:00:00Z",
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "remaining_fraction": 0.0,
+                                    "reset_time": "2026-12-13T01:00:00Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude & GPT",
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "remaining_fraction": 0.80,
+                                    "reset_time": "2026-12-06T08:00:00Z",
+                                },
+                                {
+                                    "id": "3p-weekly",
+                                    "remaining_fraction": 0.82,
+                                    "reset_time": "2026-12-12T01:00:00Z",
+                                },
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        claude_res = classify_band(dual_usage, now=now_ep, model="Claude Opus 5.5 (Medium)")
+        self.assertEqual(claude_res["bucket"], "claude")
+        self.assertEqual(claude_res["band"], "steady")
+        self.assertAlmostEqual(claude_res["used_5h"], 0.20, places=2)
+        self.assertAlmostEqual(claude_res["used_7d"], 0.18, places=2)
+        self.assertEqual(claude_res["buckets"]["gemini"]["band"], "reserve")
+        self.assertEqual(claude_res["buckets"]["claude"]["band"], "steady")
+
+        gemini_res = classify_band(dual_usage, now=now_ep, model="Gemini 4 Carbon (High)")
+        self.assertEqual(gemini_res["bucket"], "gemini")
+        self.assertEqual(gemini_res["band"], "reserve")
+        self.assertEqual(gemini_res["max_workers"], 0)
+
+        # Reverse exhaustion: 3p exhausted while Gemini is steady
+        reverse_usage = json.loads(json.dumps(dual_usage))
+        reverse_usage["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = 0.90
+        reverse_usage["command"]["data"]["groups"][0]["buckets"][1]["remaining_fraction"] = 0.92
+        reverse_usage["command"]["data"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0.04
+        self.assertEqual(
+            classify_band(reverse_usage, now=now_ep, model="claude-opus-5-5-high")["band"],
+            "reserve",
+        )
+        self.assertEqual(
+            classify_band(reverse_usage, now=now_ep, model="gemini-4-carbon-high")["band"],
+            "steady",
+        )
+
+        # CLI `band --model` and dual-bucket markdown banner
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(dual_usage)
+        rc_c, out_c, err_c = self.run_cli(
+            "band", "--repo", self.repo, "--model", "claude-opus-5-5-high", "--json"
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        snap_c = json.loads(out_c)
+        self.assertEqual(snap_c["band"]["bucket"], "claude")
+        self.assertEqual(snap_c["band"]["band"], "steady")
+        md_c = format_band_markdown(snap_c)
+        self.assertIn("band `steady` (claude 5h 20% wk 18% · gemini 5h 100% wk 100%", md_c)
+        self.assertNotIn("\u2014", md_c)
+
+        rc_g, out_g, err_g = self.run_cli(
+            "band", "--repo", self.repo, "--model", "gemini-4-carbon-high", "--json"
+        )
+        self.assertEqual(rc_g, 0, err_g)
+        self.assertEqual(json.loads(out_g)["band"]["band"], "reserve")
+
 
 class VocabularyScannerTest(HarnessBase):
 
@@ -261,6 +364,18 @@ class VocabularyScannerTest(HarnessBase):
         rep_bad = check_files([scoped], repo=self.repo)
         self.assertFalse(rep_bad["ok"])
         self.assertEqual(rep_bad["errors"], 1)
+
+    def test_no_auto_vocab_env_vars_disable_discovery(self):
+        scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
+        self.write(scoped, "Read the source file.\n")
+        for var in ("AGENTIK_NO_AUTO_VOCAB", "RESPEAK_NO_AUTO_VOCAB"):
+            with mock.patch.dict(os.environ, {var: "1"}):
+                rep = check_files([scoped], repo=self.repo)
+                self.assertTrue(rep["ok"], var)
+                self.assertIsNone(rep["vocabulary"], var)
+                # Explicit --vocabulary still works even when auto-discovery is disabled
+                rep_exp = check_files([scoped], repo=self.repo, vocab_file=self.vpath)
+                self.assertFalse(rep_exp["ok"], var)
 
 
 class HooksContractTest(HarnessBase):
@@ -343,6 +458,59 @@ class HooksContractTest(HarnessBase):
     def test_stop_hook_prevents_continuation_loops(self):
         resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})
         self.assertEqual(resp, {"decision": "stop"})
+
+    def test_pre_invocation_routes_claude_session_to_3p_bucket_from_meter_or_payload(self):
+        dual_usage = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini",
+                            "buckets": [
+                                {"id": "gemini-5h", "remaining_fraction": 0.0, "reset_time": "2026-12-06T09:00:00Z"},
+                                {"id": "gemini-weekly", "remaining_fraction": 0.0, "reset_time": "2026-12-13T01:00:00Z"},
+                            ],
+                        },
+                        {
+                            "name": "3P",
+                            "buckets": [
+                                {"id": "3p-5h", "remaining_fraction": 0.85, "reset_time": "2026-12-06T08:00:00Z"},
+                                {"id": "3p-weekly", "remaining_fraction": 0.75, "reset_time": "2026-12-12T01:00:00Z"},
+                            ],
+                        },
+                    ]
+                }
+            }
+        }
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(dual_usage)
+        # Seed statusline telemetry with Claude model on `conv-claude-1`
+        render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-claude-1",
+                "conversation_title": "Claude Swarm Worker",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 40000}},
+                "agent_state": "working",
+            },
+            color=False,
+        )
+        tpath = os.path.join(self.tmp, "claude_turn.jsonl")
+        self.write(
+            tpath,
+            '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":45000,"cache_read_tokens":5000,"output_tokens":1000}\n',
+        )
+        # Hook payload without explicit model reads `Claude Opus 5.5 (Medium)` from meter.json
+        resp = handle_hook_event(
+            "PreInvocation",
+            {"conversationId": "conv-claude-1", "cwd": self.repo, "transcriptPath": tpath},
+        )
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step["systemMessage"], "")
+        self.assertIn("band `steady` (claude 5h 15% wk 25%", step["metadata"]["user_markdown"])
+        meter = read_meter("conv-claude-1")
+        self.assertEqual(meter["quota_bucket"], "claude")
+        self.assertEqual(meter["conversation_title"], "Claude Swarm Worker")
 
 
 class SyncDualRenderAndPlugTest(HarnessBase):
@@ -560,6 +728,62 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             )
             banner = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
             self.assertIn("5h 12%", banner)
+
+    def test_statusline_dual_bucket_claude_vs_gemini_wide_and_narrow(self):
+        dual_quota = {
+            "gemini-5h": {"remaining_fraction": 0.0, "reset_time": "2026-12-06T09:00:00Z"},
+            "gemini-weekly": {"remaining_fraction": 0.0, "reset_time": "2026-12-13T01:00:00Z"},
+            "3p-5h": {"remaining_fraction": 0.80, "reset_time": "2026-12-06T08:00:00Z"},
+            "3p-weekly": {"remaining_fraction": 0.82, "reset_time": "2026-12-12T01:00:00Z"},
+        }
+        claude_wide = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-claude",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 150,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("steady (claude 5h 20% · wk 18% · gemini wk 100%", claude_wide)
+        meter_c = read_meter("conv-sl-claude")
+        self.assertEqual(meter_c["quota_bucket"], "claude")
+        self.assertEqual(meter_c["band"], "steady")
+
+        claude_narrow = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-claude",
+                "model": {"id": "claude-opus-5-5-medium", "display_name": "Claude Opus 5.5 (Medium)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 120,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("steady (claude 5h 20% · wk 18%,", claude_narrow)
+        self.assertNotIn("gemini wk", claude_narrow)
+
+        gemini_wide = render_statusline(
+            {
+                "cwd": self.repo,
+                "conversation_id": "conv-sl-gemini",
+                "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+                "context_window": {"current_usage": {"input_tokens": 50000}},
+                "quota": dual_quota,
+                "terminal_width": 150,
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertIn("reserve (gemini 5h 100% · wk 100% · claude wk 18%", gemini_wide)
+        meter_g = read_meter("conv-sl-gemini")
+        self.assertEqual(meter_g["quota_bucket"], "gemini")
+        self.assertEqual(meter_g["band"], "reserve")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,11 @@
 LICENSE: person  # the copyright line keeps the owner's name
 plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
 scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+plugin/lib/agentik_hygiene.py: renamed  # canonical hygiene patterns imported by scrub
 plugin/lib/agentik_harness/band.py: renamed  # c1 fallback: reads old gate state folder when new one is absent
+plugin/lib/agentik_suite/sources.py: email  # ssh host prefix split across string literals
 # sibling: agentik-harness coordinates the sibling plugins across Antigravity, Claude Code and Auggie
+setup: sibling  # root bootstrap entrypoint invoking agentik-harness setup
 .claude/edit-gates: sibling  # edit-gates header names decisions render and answer
 .claude/respeak/*: sibling  # this repo's own respeak layer
 .gitignore: sibling  # local lock and worktree paths
@@ -24,6 +27,11 @@ plugin/.claude-plugin/*: sibling  # manifest
 plugin/bin/*: sibling  # canonical launcher and door
 plugin/lib/*: sibling  # runner and conf
 plugin/lib/agentik_term/*: sibling  # vendored writer package
+plugin/lib/agentik_suite/*: sibling  # multi-host suite control-plane package
+plugin/lib/scaffold/*/*: sibling  # hq scaffold files naming decisions
+plugin/lib/scaffold/*/*/*: sibling  # hq scaffold scripts
+plugin/lib/scaffold/*/*/*/*: sibling  # hq scaffold nested config
+plugin/lib/scaffold/hq/CLAUDE.md: sibling,renamed  # hq scaffold contract
 plugin/lib/agentik_harness/*: sibling  # driver package calling sibling tools
 plugin/lib/agentik_harness/agy_plugin/*: sibling  # Antigravity plugin template
 plugin/lib/agentik_harness/agy_plugin/*/*: sibling  # Antigravity rules and skills

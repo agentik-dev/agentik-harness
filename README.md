@@ -2,17 +2,17 @@
 
 <img src="assets/icon.svg" alt="" width="56" align="left">
 
-agentik-harness is the multi-host driver of the agentik suite. One stdlib Python CLI, `agentik harness`, compiles declarative preferences and project vocabulary into native plugins, rules, and hooks for Antigravity, Claude Code, and Auggie.
-Use it when one owner works across Antigravity Ultra, Claude Code Ultra, and Auggie. You get the same narrative register, decision cutoffs, and usage-window pacing without wrapping each host in a lowest-common-denominator shell.
+agentik-harness is the multi-host bootstrap entry point and control plane of the agentik suite. `./setup` and `agentik` manage plugins, launchers, status, doctor, config, and preferences across Antigravity, Claude Code, and Auggie.
+Use it when one owner works across Antigravity Ultra, Claude Code Ultra, and Auggie. You get one bootstrap and control plane without wrapping each host in a lowest-common-denominator shell.
 
-Install the launcher from a checkout, then sync the Antigravity plugin:
+Bootstrap the suite from this checkout, then inspect cross-tool and Antigravity status:
 
 ```sh
-make install
-agentik harness sync --host agy
+./setup
+agentik status
 ```
 
-It needs git and the system's Python at 3.9 or newer, installs no external package, and leaves installed Claude Code plugins untouched.
+It needs git and the system's Python at 3.9 or newer, auto-detects installed host CLIs (`claude`, `agy`, `auggie`), and installs no external package.
 Part of [agentik](https://github.com/agentik-dev): the other tools, and how to leave.
 
 ## Why it exists
@@ -37,46 +37,41 @@ All three hosts read the same `DECISIONS.md`, `HANDOFF.md`, `NICE_TO_HAVE.md`, `
 
 ## Install
 
-Freeze `plugin/lib/` under `~/.local/share/agentik-harness/<hash>/` and place `~/.local/bin/agentik-harness` and the `agentik` front door:
+Bootstrap the Agentik suite across your installed hosts (`--host claude|agy|auggie|all`, auto-detected from `PATH` by default):
 
 ```sh
-make install
-agentik harness sync --host agy
-agentik harness doctor
+./setup --dry-run
+./setup
+agentik doctor
 ```
 
-`doctor` checks six surfaces in one read and writes nothing:
-
-```text
-$ agentik harness doctor
-ok python: 3.9.6 (/Library/Developer/CommandLineTools/usr/bin/python3)
-ok tool: agentik-harness 0.1.5 (~/.local/bin/agentik-harness)
-ok preferences: layers [default, user, tree], ceiling 350000 tokens
-ok agy-plugin: ~/.gemini/config/plugins/agentik-agy (plugin.json + root hooks.json)
-ok vocabulary: /opt/work/project/.agentik/vocabulary.yaml (11 compiled rules)
-ok decisions: ~/.local/bin/agentik-decisions
-```
-
-Validate the generated Antigravity plugin strictly at any time with `agy plugin validate --strict ~/.gemini/config/plugins/agentik-agy`.
+On an Antigravity-only or Auggie-only machine without `claude` on `PATH`, `./setup` freezes `plugin/lib/` under `~/.local/share/agentik-harness/<hash>/`, places `~/.local/bin/agentik-harness` and `~/.local/bin/agentik`, and compiles the host targets (`agentik-agy` or `.augment/rules/agentik.md`). On a machine with `claude`, `./setup` also configures the `agentik` marketplace and default Claude Code plugins (`session`, `decisions`, `agents`).
 
 ## The tool
 
-`agentik harness <verb>` runs on `/usr/bin/python3` (`-I`, stdlib only) and answers the suite front door's `GUIDE.md` §11 plug, so `agentik doctor`, `agentik config`, and `agentik status` include `harness` automatically.
+Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik harness <verb>` run on `/usr/bin/python3` (`-I`, stdlib only). They answer the `GUIDE.md` §11 plug (`describe --json`, `describe config --json`, `doctor --json`).
 
 | verb | what it does | writes |
 | --- | --- | --- |
+| `setup [PLUGIN...] [--host claude\|agy\|auggie\|all] [--dry-run] [--yes]` | bootstraps marketplace plugins, CLI launchers, `agentik` front door, and host targets across installed hosts | `~/.local/{bin,share}/`, host target files, `setup.jsonl` (nothing under `--dry-run`) |
+| `update [NAME...] [--host claude\|agy\|auggie\|all] [--dry-run] [--yes]` | updates installed plugins, CLI launchers, and host targets while holding if an unattended run is live | updated plugin cache, launchers, host targets (nothing under `--dry-run`) |
+| `remove [PLUGIN...] [--all] [--host claude\|agy\|auggie\|all] [--dry-run] [--yes]` | uninstalls chosen plugins or the full suite while keeping user config and state folders | removes launchers/plugins, logs to `setup.jsonl` (nothing under `--dry-run`) |
+| `status [PATH...] [--check] [--all] [--json]` | joins cross-tool watchers, sessions, gate, backlog, runs, rows, and owner waits with Antigravity sessions | `suite/` describe cache only |
+| `doctor [--host claude\|agy\|auggie\|all] [--all] [--json]` | checks Python floor, `agentik` door, launchers, preferences, `agentik-agy`, vocabulary, and sibling tools | nothing |
+| `config [TOOL[.KEY]] [--changed] [--user-files] [--pick] [--json]` | lists, searches, and inspects active configuration settings and layer origins across tools | `suite/` describe cache only |
+| `inbox [REPO...] [N...] \| inbox answer REPO N --pick L\|--say T` | aggregates open owner questions, charter waits, and backlog handoffs across checkouts | delegates `inbox answer` to `reply` |
+| `issue / issues / send / scrub` | drafts, scrubs, inspects, and sends privacy-checked public issue reports from a terminal | `issues/` state folder on draft/send; `scrub` writes nothing |
+| `init --kind hq DIR \| records [DIR] \| completion zsh\|bash` | initializes a fresh `hq` repository, resolves `agentik.records/1`, or prints shell tab-completion | `init` writes `DIR` (unless `--dry-run`); `records` and `completion` write nothing |
 | `sync [--host agy\|claude\|auggie\|all] [--plugin-dir DIR] [--dry-run] [REPO...]` | compiles merged preferences into `agentik-agy`, `.augment/rules/agentik.md`, and dual-rendered `AGENTS.md` | target plugin/rule files and `AGENTS.md` (unless `--dry-run`) |
-| `band [--repo DIR] [--refresh] [--json]` | reads cached `agy usage --json` (180 s TTL) and session `meter.json`, computes the pacing band, and prints the one-line status banner | `agy-usage.json` when refreshed |
+| `band [--repo DIR] [--model M] [--refresh] [--json]` | reads cached `agy usage --json` (180 s TTL) and session `meter.json`, selects the active `gemini` or `claude` (`3p`) quota bucket, and prints the one-line status banner | `agy-usage.json` when refreshed |
 | `vocabulary check [FILE...] [--repo DIR] [--vocabulary V] [--json]` | scans prose outside code fences and backticks against `.agentik/vocabulary.yaml` in zero tokens | nothing |
 | `render [--repo DIR] [--check] [--agents-md]` | runs `agentik decisions render` when installed and keeps `AGENTS.md` and `.claude/edit-gates` synchronized with `CLAUDE.md` | `CLAUDE.md`, `AGENTS.md`, `.claude/edit-gates` (nothing under `--check`) |
 | `ask [N...] [--repo DIR] [--format agy\|claude]` | formats open questions from `OPEN-QUESTIONS.md` into 4-question Antigravity `ask_question` batches or Claude `AskUserQuestion` JSON | nothing in standalone `agy` mode |
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn --charter FILE [--state FILE] [--model M] [--dry-run]` | starts a fresh Antigravity conversation seeded with the sitting charter via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
-| `status [--json]` | joins Antigravity metered sessions and live `ConversationService/ListConversations` state with `agentik-observer` | nothing |
 | `statusline [--no-color]` | renders the persistent bottom-of-screen TUI banner for Antigravity `/statusline` from `stdin` JSON | `sessions/<cid>/meter.json` |
 | `hook <SessionStart\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity hook handler reading camelCase JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` |
-| `doctor [--json]` | checks the Python 3.9 floor, `PATH` launcher, preference layers, `agentik-agy` files, active vocabulary, and `decisions` CLI | nothing |
-| `describe --json \| describe config --json [KEY]` | emits `agentik.describe/1` or `agentik.config/1` for `agentik-suite` | nothing |
+| `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
 | `install-cli [--prefix P] [--force]` | freezes `plugin/lib/` and writes `agentik-harness` and `agentik` under `P/bin` (default `~/.local`) | `P/share/agentik-harness/` and `P/bin/` |
 
 Exit codes follow the suite convention:
@@ -115,7 +110,7 @@ Preferences resolve across five layers from lowest to highest, and the layer nea
 | `repo` | `<repo>/.agentik/config.yaml` | yes | repository-committed overrides and device guards |
 | `local` | `<repo>/.agentik/config.local.yaml` | no (gitignored) | temporary per-checkout overrides |
 
-Project vocabulary lives in `<tree_or_repo>/.agentik/vocabulary.yaml` and runs deterministically in Python with zero model tokens.
+Project vocabulary lives in `<tree_or_repo>/.agentik/vocabulary.yaml` and runs deterministically in Python with zero model tokens. Set `AGENTIK_NO_AUTO_VOCAB=1` or `RESPEAK_NO_AUTO_VOCAB=1` to disable auto-discovery.
 It enforces preferred domain terms, retires coined metaphors with regex `exceptions` and path `scopes`, and forbids em-dashes when `no_em_dash: true`. It also refuses bare internal row codes (such as `p8c` or `nm13`) in owner-facing questions unless wrapped in backticks (`k8s`, `p2p`, and `c2c` are excluded):
 
 ```yaml
@@ -144,7 +139,7 @@ retired:
 ## Pacing bands and context ceiling
 
 `agentik harness band` caches `agy usage --json` under `~/.local/state/agentik-harness/agy-usage.json` for 180 seconds so `PreInvocation` reads in under 2 ms.
-It evaluates both `gemini-5h` and `gemini-weekly` buckets (comparing weekly usage against linear 7-day elapsed time from `reset_time`) and classifies each turn into one of four smooth bands:
+It evaluates both `gemini-5h`/`gemini-weekly` and `3p-5h`/`3p-weekly` (`claude`) buckets. Routing by the active session model and comparing weekly usage against linear 7-day elapsed time from `reset_time`, it classifies each turn into one of four smooth bands:
 
 | Band | Trigger | Max builders | Model routing (`agy`) | Unattended behaviour |
 | --- | --- | --- | --- | --- |
@@ -174,13 +169,15 @@ For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `C
 
 Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 floor) with a cleared environment and temp `HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME`:
 
-| Class in [tests/test_harness.py](/tests/test_harness.py) | What it pins |
+| Class in [tests/test_harness.py](/tests/test_harness.py) and [tests/test_suite_plane.py](/tests/test_suite_plane.py) | What it pins |
 | --- | --- |
 | `YamlAndLayersTest` | nested maps, lists, multiline `>-` blocks, and five-layer preference precedence |
-| `BandAndMeterTest` | `steady`, `paced`, `conserve`, and `reserve` transitions, live nested `buckets[]` schema, sleep math, and `OK` / `CHECKPOINT` / `RESPAWN` marks |
-| `VocabularyScannerTest` | retired metaphors, preferred replacements, path-scoped globs, backticked row ids, `k8s`/`p2p`/`c2c` exemptions, and em-dash refusals |
+| `BandAndMeterTest` | `steady`, `paced`, `conserve`, and `reserve` transitions, `claude` (`3p-*`) vs `gemini` model bucket routing, live nested `buckets[]` schema, sleep math, and `OK` / `CHECKPOINT` / `RESPAWN` marks |
+| `VocabularyScannerTest` | retired metaphors, preferred replacements, path-scoped globs, backticked row ids, `k8s`/`p2p`/`c2c` exemptions, `AGENTIK_NO_AUTO_VOCAB=1` / `RESPEAK_NO_AUTO_VOCAB=1`, and em-dash refusals |
 | `HooksContractTest` | zero-token `user_markdown` banner in `steady`, exit-0 JSON `deny` on `edit-gates`, `ask_question` vocabulary refusals, `command_guards`, and `Stop` loop prevention |
 | `SyncDualRenderAndPlugTest` | `sync --host all`, dual `AGENTS.md` block sync, standalone `ask --format agy`, `respawn --dry-run`, and `agentik.{describe,config,doctor}/1` schemas |
+| `HostDetectionAndSetupTest` | `./setup --dry-run` and `--yes` on Antigravity-only, Auggie-only, and Claude Code hosts without requiring `claude` on `PATH` |
+| `StatusConfigDoctorInboxAndVerbsTest` | unified cross-tool + Antigravity `status`, `config`, `inbox`, `init`, `records`, `scrub`, `completion`, and top-level `agentik` dispatch |
 
 `make check` runs under `scripts/bounded`, in order: `test` (3.12 and 3.9 floor), `lint` (`compileall` and `scripts/readme-top`), `doclint` (`scripts/doclint` and `scripts/recordlint`), `hygiene` (`vendored.sha256`, `doclint` sha256, and `scripts/hygiene`), `plugin-version-check`, `descriptions`, `decisions` (`render --check` on both `CLAUDE.md` and `AGENTS.md`), `rendered.sha256` freshness, and the tracked em-dash check.
 
@@ -200,10 +197,11 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.1.5`, rendered `2026-12-05`, `19` unittest cases.
+Status: version `0.2.0`, rendered `2026-12-06`, `32` unittest cases.
 
 | Surface | State |
 | --- | --- |
+| Multi-host `./setup`, `update`, `remove`, `status`, `doctor`, `config`, `inbox` | Working |
 | Multi-host `sync` (`agy`, `auggie`, `claude`) and dual `AGENTS.md` render | Working |
 | Smooth 5h + weekly pacing (`band`) and 350K context meter | Working |
 | Zero-token project vocabulary check (`vocabulary`) | Working |
@@ -230,10 +228,12 @@ design/readme/                 source.md, contract.txt, and rendered.sha256
 history/sittings/              one charter per working session
 plugin/.claude-plugin/         plugin manifest (version pin)
 plugin/bin/                    vendored plugin-launcher and agentik front door
-plugin/lib/agentik_harness/    stdlib Python 3.9 package (13 modules)
+plugin/lib/agentik_harness/    stdlib Python 3.9 multi-host driver package
+plugin/lib/agentik_suite/      stdlib Python 3.9 suite control-plane package
 plugin/skills/harness/         Claude skill wrapper
 scripts/                       vendored commons linters and readme-render.sh
-tests/test_harness.py          hermetic stdlib unittest suite
+setup                          front-door POSIX sh bootstrap across installed hosts
+tests/                         hermetic stdlib unittest suites (3.12 and 3.9 floor)
 ```
 
 `make readme` renders this README from `design/readme/source.md` in technical mode; `make check` refuses a README whose hashes drift from `design/readme/rendered.sha256`.

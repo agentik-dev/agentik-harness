@@ -1,0 +1,394 @@
+"""Comprehensive unit tests for `agentik-harness` (Python 3.9+ stdlib)."""
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from agentik_harness import VERSION
+from agentik_harness.band import classify_band, collect_band_snapshot, format_band_markdown
+from agentik_harness.cli import main as cli_main
+from agentik_harness.hooks import handle_hook_event
+from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
+from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
+
+
+SAMPLE_USAGE = {
+    "command": {
+        "data": {
+            "groups": [
+                {
+                    "id": "gemini-5h",
+                    "remaining_fraction": 0.80,
+                    "reset_time": "2026-12-06T06:00:00Z",
+                },
+                {
+                    "id": "gemini-weekly",
+                    "remaining_fraction": 0.78,
+                    "reset_time": "2026-12-10T06:00:00Z",
+                },
+            ]
+        }
+    }
+}
+
+SAMPLE_VOCAB = """\
+version: 1
+domain: "cluster lifecycle"
+rules:
+  no_bare_row_codes_to_owner: true
+  no_em_dash: true
+preferred:
+  - term: "release slice"
+    instead_of: ["dropzone"]
+    severity: error
+retired:
+  - phrase: "window"
+    severity: error
+    exceptions: ["usage window", "context window"]
+    fix: "retired metaphor; name the concrete phase"
+  - phrase: "source"
+    severity: error
+    scopes: ["docs/chores/*.md"]
+    fix: "state the repository path directly"
+"""
+
+
+class HarnessBase(unittest.TestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp(prefix="agentik-harness-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.config = os.path.join(self.tmp, "config")
+        self.state = os.path.join(self.tmp, "state")
+        self.plugin_dir = os.path.join(self.home, ".gemini", "config", "plugins", "agentik-agy")
+        for d in (self.home, self.config, self.state):
+            os.makedirs(d)
+        self.env = {
+            "HOME": self.home,
+            "XDG_CONFIG_HOME": self.config,
+            "XDG_STATE_HOME": self.state,
+            "AGENTIK_AGY_PLUGIN_DIR": self.plugin_dir,
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        }
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.repo = os.path.join(self.tmp, "workspace", "sample-repo")
+        os.makedirs(self.repo)
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "-C", self.repo, "init", "-q"], env=git_env, check=True)
+
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        rc = cli_main(list(argv), out=out, err=err)
+        return rc, out.getvalue(), err.getvalue()
+
+
+class YamlAndLayersTest(HarnessBase):
+
+    def test_yaml_parser_handles_nested_maps_lists_and_blocks(self):
+        raw = """\
+version: 1
+context:
+  ceiling_tokens: 350000
+  avoid_compaction: true
+command_guards:
+  - deny_pattern: "ssh prod-box"
+    reason: >-
+      Never SSH directly
+      to the live box.
+"""
+        parsed = parse_yaml(raw)
+        self.assertEqual(parsed["version"], 1)
+        self.assertEqual(parsed["context"]["ceiling_tokens"], 350000)
+        self.assertIs(parsed["context"]["avoid_compaction"], True)
+        self.assertEqual(len(parsed["command_guards"]), 1)
+        self.assertEqual(
+            parsed["command_guards"][0]["reason"], "Never SSH directly to the live box."
+        )
+
+    def test_layered_preferences_merge_order(self):
+        self.write(
+            os.path.join(self.config, "agentik", "preferences.yaml"),
+            "context:\n  ceiling_tokens: 320000\nalignment:\n  cutoff_severity: S3\n",
+        )
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.yaml"),
+            "alignment:\n  cutoff_severity: S2\n",
+        )
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.local.yaml"),
+            "context:\n  ceiling_tokens: 350000\n",
+        )
+        merged, layers = load_merged_preferences(cwd=self.repo)
+        self.assertEqual(merged["context"]["ceiling_tokens"], 350000)
+        self.assertEqual(merged["alignment"]["cutoff_severity"], "S2")
+        present = [ly["name"] for ly in layers if ly["present"]]
+        self.assertEqual(present, ["default", "user", "repo", "local"])
+
+
+class BandAndMeterTest(HarnessBase):
+
+    def test_steady_paced_conserve_and_reserve_transitions(self):
+        now_ep = 1796518800.0  # 2026-12-06T01:00:00Z
+        steady = classify_band(SAMPLE_USAGE, now=now_ep)
+        self.assertEqual(steady["band"], "steady")
+        self.assertEqual(steady["build_model"], "flash")
+        self.assertEqual(steady["design_model"], "pro")
+
+        paced_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        paced_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.25  # 75% used
+        paced = classify_band(paced_usage, now=now_ep)
+        self.assertEqual(paced["band"], "paced")
+        self.assertEqual(paced["build_model"], "flash_lite")
+        self.assertEqual(paced["cooldown_seconds"], 90)
+
+        conserve_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        conserve_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.14  # 86% used
+        conserve = classify_band(conserve_usage, now=now_ep)
+        self.assertEqual(conserve["band"], "conserve")
+        self.assertIs(conserve["routine_only"], True)
+
+        reserve_usage = json.loads(json.dumps(SAMPLE_USAGE))
+        reserve_usage["command"]["data"]["groups"][0]["remaining_fraction"] = 0.05  # 95% used
+        reserve = classify_band(reserve_usage, now=now_ep)
+        self.assertEqual(reserve["band"], "reserve")
+        self.assertEqual(reserve["max_workers"], 0)
+        self.assertGreater(reserve["sleep_seconds"], 18000)
+
+    def test_context_meter_marks_ok_checkpoint_and_respawn(self):
+        tpath = os.path.join(self.tmp, "transcript.jsonl")
+        self.write(tpath, "x" * (42 * 4200))  # ~42k tokens
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+
+        snap_ok = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_ok["context"]["mark"], "OK")
+        banner = format_band_markdown(snap_ok)
+        self.assertIn("band `steady`", banner)
+        self.assertNotIn("\u2014", banner)
+
+        self.write(tpath, "x" * int(290000 * 4.2))
+        snap_cp = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_cp["context"]["mark"], "CHECKPOINT")
+
+        self.write(tpath, "x" * int(325000 * 4.2))
+        snap_rs = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-1", transcript_path=tpath
+        )
+        self.assertEqual(snap_rs["context"]["mark"], "RESPAWN")
+
+
+class VocabularyScannerTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        self.vpath = os.path.join(self.repo, ".agentik", "vocabulary.yaml")
+        self.write(self.vpath, SAMPLE_VOCAB)
+        self.spec = load_vocabulary_spec(self.vpath)
+
+    def test_catches_retired_preferred_em_dash_and_bare_row_codes(self):
+        bad = "Hold the drain window in the dropzone for p8c \u2014 now.\n"
+        hits = check_text(bad, self.spec, rel_path="OPEN-QUESTIONS.md", owner_facing=True)
+        kinds = {h["kind"] for h in hits}
+        self.assertEqual(kinds, {"retired", "preferred", "bare_row_code", "em_dash"})
+
+    def test_respects_exceptions_scopes_and_backticks(self):
+        clean = "Keep the 350k context window for `p8c` on k8s and p2p.\n"
+        hits = check_text(clean, self.spec, rel_path="OPEN-QUESTIONS.md", owner_facing=True)
+        self.assertEqual(hits, [])
+
+        # Scoped rule (`source` under `docs/chores/*.md` only).
+        unscoped = os.path.join(self.repo, "docs", "notes.md")
+        scoped = os.path.join(self.repo, "docs", "chores", "cleanup.md")
+        self.write(unscoped, "Read the source file.\n")
+        self.write(scoped, "Read the source file.\n")
+        rep_ok = check_files([unscoped], repo=self.repo)
+        self.assertTrue(rep_ok["ok"])
+        rep_bad = check_files([scoped], repo=self.repo)
+        self.assertFalse(rep_bad["ok"])
+        self.assertEqual(rep_bad["errors"], 1)
+
+
+class HooksContractTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        self.write(os.path.join(self.repo, ".agentik", "vocabulary.yaml"), SAMPLE_VOCAB)
+        self.write(
+            os.path.join(self.repo, ".agentik", "config.yaml"),
+            'command_guards:\n  - deny_pattern: "\\\\bssh\\\\s+live-nas\\\\b"\n'
+            '    reason: "Live NAS denies direct SSH."\n',
+        )
+        self.write(os.path.join(self.repo, ".claude", "edit-gates"), "DECISIONS.md\nAGENTS.md\n")
+
+    def test_pre_invocation_emits_zero_token_banner_in_steady_ok(self):
+        resp = handle_hook_event(
+            "PreInvocation",
+            {"conversationId": "c1", "cwd": self.repo},
+        )
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertEqual(step["systemMessage"], "")
+        self.assertIn("**Agentik**", step["metadata"]["user_markdown"])
+
+    def test_pre_tool_use_denies_gated_file_with_exit_zero_json(self):
+        resp = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": os.path.join(self.repo, "AGENTS.md")},
+                },
+            },
+        )
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("AGENTS.md", resp["reason"])
+
+    def test_pre_tool_use_denies_ask_question_with_retired_word_or_em_dash(self):
+        resp = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {
+                    "name": "ask_question",
+                    "args": {
+                        "questions": [
+                            {
+                                "question": "Keep the drain window open?",
+                                "options": ["(Recommended) Yes: Keeps it", "No: Drops it"],
+                            }
+                        ]
+                    },
+                },
+            },
+        )
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("window", resp["reason"])
+
+    def test_pre_tool_use_enforces_command_guards(self):
+        denied = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh live-nas uname -a"}},
+            },
+        )
+        self.assertEqual(denied["decision"], "deny")
+        self.assertIn("Live NAS", denied["reason"])
+
+        allowed = handle_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}},
+            },
+        )
+        self.assertEqual(allowed["decision"], "allow")
+
+    def test_stop_hook_prevents_continuation_loops(self):
+        resp = handle_hook_event("Stop", {"continuationActive": True, "cwd": self.repo})
+        self.assertEqual(resp, {"decision": "stop"})
+
+
+class SyncDualRenderAndPlugTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        self.write(os.path.join(self.repo, "DECISIONS.md"), "# Decisions\n\n## In force\n")
+        self.write(
+            os.path.join(self.repo, "CLAUDE.md"),
+            "# Contract\n\n<!-- BEGIN GENERATED: decisions -->\n"
+            "Generated from `DECISIONS.md` by `agentik decisions render`; edit the ledger and rerun it, never this block.\n\n"
+            "- 1 Test rule (Build)\n"
+            "<!-- END GENERATED: decisions -->\n",
+        )
+        self.write(
+            os.path.join(self.repo, "OPEN-QUESTIONS.md"),
+            "# Decisions for the owner\n\n"
+            "## 4. Choose cache ttl\n\n"
+            "**Where things stand.** Usage polling runs locally.\n\n"
+            "**The choice.** Poll every 180 seconds?\n\n"
+            "**What each answer sets in motion.**\n\n"
+            "- **Keep 180s (Recommended).** Fast hook reads.\n"
+            "- **Use 60s.** Fresher window numbers.\n\n"
+            "**Recommendation.** Keep 180 seconds.\n\n"
+            "**Your answer:**\n",
+        )
+
+    def test_sync_writes_agy_plugin_auggie_rules_and_dual_agents_md(self):
+        rc, out, err = self.run_cli("sync", "--host", "all", self.repo)
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "plugin.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "hooks.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "rules", "AGENTS.md")))
+        self.assertTrue(
+            os.path.isfile(
+                os.path.join(self.plugin_dir, "skills", "unattended", "scripts", "orchestrate.py")
+            )
+        )
+        self.assertTrue(os.path.isfile(os.path.join(self.repo, ".augment", "rules", "agentik.md")))
+        agents_path = os.path.join(self.repo, "AGENTS.md")
+        self.assertTrue(os.path.isfile(agents_path))
+        with open(agents_path, encoding="utf-8") as fh:
+            agents_text = fh.read()
+        self.assertIn("agentik decisions render --into AGENTS.md", agents_text)
+        self.assertNotIn("\u2014", agents_text)
+
+    def test_ask_format_agy_standalone_bridge(self):
+        rc, out, err = self.run_cli("ask", "--repo", self.repo, "--format", "agy")
+        self.assertEqual(rc, 0, err)
+        batches = json.loads(out)
+        self.assertEqual(len(batches), 1)
+        q = batches[0]["questions"][0]
+        self.assertTrue(q["question"].startswith("[Decision 4: Choose cache ttl]"))
+        self.assertTrue(q["options"][0].startswith("(Recommended) Keep 180s:"))
+        self.assertIs(q["is_multi_select"], False)
+
+    def test_plug_describe_config_doctor_and_respawn_dry_run(self):
+        rc_d, out_d, err_d = self.run_cli("describe", "--json")
+        self.assertEqual(rc_d, 0, err_d)
+        desc = json.loads(out_d)
+        self.assertEqual(desc["schema"], "agentik.describe/1")
+        self.assertEqual(desc["tool"], "harness")
+        self.assertEqual(desc["version"], VERSION)
+
+        rc_c, out_c, err_c = self.run_cli("describe", "config", "--json")
+        self.assertEqual(rc_c, 0, err_c)
+        cfg = json.loads(out_c)
+        self.assertEqual(cfg["schema"], "agentik.config/1")
+
+        rc_doc, out_doc, err_doc = self.run_cli("doctor", "--json")
+        self.assertEqual(rc_doc, 0, err_doc)
+        doc = json.loads(out_doc)
+        self.assertEqual(doc["schema"], "agentik.doctor/1")
+        self.assertEqual(doc["failed"], 0)
+
+        charter = os.path.join(self.repo, "charter.md")
+        self.write(charter, "# Sitting\n")
+        rc_r, out_r, err_r = self.run_cli("respawn", "--charter", charter, "--dry-run")
+        self.assertEqual(rc_r, 0, err_r)
+        resp = json.loads(out_r)
+        self.assertTrue(resp["dry_run"])
+        self.assertEqual(resp["request"]["model"], "pro")
+
+
+if __name__ == "__main__":
+    unittest.main()

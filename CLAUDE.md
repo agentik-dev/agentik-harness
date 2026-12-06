@@ -1,0 +1,20 @@
+# agentik-harness: the agent contract
+
+This repository compiles declarative Agentik preferences (`preferences.yaml`, `.agentik/config.yaml`) and project vocabulary (`.agentik/vocabulary.yaml`) into native configurations, lifecycle hooks, and unattended pacing workflows for Antigravity, Claude Code, and Auggie.
+
+- Run `make check` before finishing any slice; `make install` freezes `plugin/lib/` and places `agentik-harness` on `PATH`.
+- Keep every module under `plugin/lib/agentik_harness/` compatible with the Python 3.9 standard library and free of external dependencies.
+- Zero em-dashes in tracked files.
+
+<!-- BEGIN GENERATED: decisions -->
+Generated from `DECISIONS.md` by `agentik decisions render`; edit the ledger and rerun it, never this block.
+
+1. **Commit by explicit path.** Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word. (2026-12-05)
+
+The other entries in force, one line each; `agentik decisions show N` reads one.
+
+- 2 Stdlib Python 3.9 floor (Architecture)
+- 3 Dual instruction rendering (Architecture)
+- 4 350K context ceiling without compaction (Architecture)
+- 5 Non-destructive Claude Code coexistence (Architecture)
+<!-- END GENERATED: decisions -->

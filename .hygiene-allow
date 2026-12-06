@@ -1,0 +1,30 @@
+# The hygiene allowlist (scripts/hygiene): <path-glob>: <group>[,<group>]  # why
+# One row per file, each with its reason; no row allows a private name.
+
+LICENSE: person  # the copyright line keeps the owner's name
+plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
+scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+# sibling: agentik-harness coordinates the sibling plugins across Antigravity, Claude Code and Auggie
+.gitignore: sibling  # local lock and worktree paths
+.hygiene-allow: sibling  # this file names the sibling plugins
+AGENTS.md: sibling  # dual-rendered contract naming decisions
+CLAUDE.md: sibling  # rendered contract naming decisions
+DECISIONS.md: sibling  # ledger naming sibling tools
+HANDOFF.md: sibling  # build order naming sibling tools
+Makefile: sibling  # check and install targets
+NICE_TO_HAVE.md: sibling  # wish list naming sibling tools
+OPEN-QUESTIONS.md: sibling  # open questions file
+README.md: sibling  # public documentation naming sibling plugins
+design/readme/*: sibling  # README source naming sibling plugins
+history/sittings/*: sibling  # sitting charters naming sibling tools
+plugin/.claude-plugin/*: sibling  # manifest
+plugin/bin/*: sibling  # canonical launcher and door
+plugin/lib/*: sibling  # runner and conf
+plugin/lib/agentik_term/*: sibling  # vendored writer package
+plugin/lib/agentik_harness/*: sibling  # driver package calling sibling tools
+plugin/lib/agentik_harness/agy_plugin/*: sibling  # Antigravity plugin template
+plugin/lib/agentik_harness/agy_plugin/*/*: sibling  # Antigravity rules and skills
+plugin/lib/agentik_harness/agy_plugin/*/*/*: sibling  # Antigravity skill scripts
+plugin/skills/*/*: sibling  # Claude skill wrapper
+scripts/*: sibling  # vendored commons scripts
+tests/*: sibling  # unit tests exercising sibling integrations

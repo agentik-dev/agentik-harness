@@ -17,4 +17,7 @@ The other entries in force, one line each; `agentik decisions show N` reads one.
 - 3 Dual instruction rendering (Architecture)
 - 4 350K context ceiling without compaction (Architecture)
 - 5 Non-destructive Claude Code coexistence (Architecture)
+- 6 At-most-once Stop handover and XDG fallback for interactive tabs (Architecture)
+- 7 Interactive terminal pane switching via agentik harness session (Architecture)
+- 8 Multi-wave /swarm coordinator rotation at wave boundaries (Architecture)
 <!-- END GENERATED: decisions -->

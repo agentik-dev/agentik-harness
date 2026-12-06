@@ -1,6 +1,7 @@
 ---
 name: harness
 description: Sync declarative Agentik preferences, usage-window pacing, and project vocabulary across Antigravity, Claude Code, and Auggie.
+allowed-tools: Bash(agentik-harness *)
 ---
 
 # Agentik Harness

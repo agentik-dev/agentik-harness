@@ -39,7 +39,7 @@ Part of [agentik](https://github.com/agentik-dev): the other tools, and how to l
 
 ## Status
 
-Status: version `0.1.0`, rendered `2026-12-05`, `14` unittest cases.
+Status: version `0.1.1`, rendered `2026-12-05`, `14` unittest cases.
 
 ## License
 

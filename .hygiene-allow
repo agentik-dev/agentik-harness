@@ -4,7 +4,9 @@
 LICENSE: person  # the copyright line keeps the owner's name
 plugin/.claude-plugin/plugin.json: person  # the author field keeps the owner's name
 scripts/doclint: renamed  # not vendored in r1, byte-identical across the repos
+plugin/lib/agentik_harness/band.py: renamed  # c1 fallback: reads old gate state folder when new one is absent
 # sibling: agentik-harness coordinates the sibling plugins across Antigravity, Claude Code and Auggie
+.claude/edit-gates: sibling  # edit-gates header names decisions render and answer
 .gitignore: sibling  # local lock and worktree paths
 .hygiene-allow: sibling  # this file names the sibling plugins
 AGENTS.md: sibling  # dual-rendered contract naming decisions

@@ -20,8 +20,9 @@ from agentik_harness.band import (
 )
 from agentik_harness.cli import main as cli_main
 from agentik_harness.decisions_bridge import sync_agents_md
-from agentik_harness.hooks import handle_hook_event
-from agentik_harness.statusline import render_statusline
+from agentik_harness.hooks import handle_auggie_hook_event, handle_hook_event
+from agentik_harness.statusline import detect_statusline_host, render_statusline
+from agentik_harness.sync import sync_targets
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
 from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
 
@@ -784,6 +785,197 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         meter_g = read_meter("conv-sl-gemini")
         self.assertEqual(meter_g["quota_bucket"], "gemini")
         self.assertEqual(meter_g["band"], "reserve")
+        self.assertNotIn("\n", claude_wide)
+        self.assertNotIn("\n", gemini_wide)
+
+    def test_statusline_claude_host_from_stdin_and_session_state(self):
+        cstate = os.path.join(self.state, "-".join(("claude", "code", "session")))
+        sdir = os.path.join(cstate, "sessions", "cc-sid-1")
+        adir = os.path.join(cstate, "admission")
+        os.makedirs(sdir, exist_ok=True)
+        os.makedirs(adir, exist_ok=True)
+        self.write(
+            os.path.join(sdir, "meter.json"),
+            json.dumps({
+                "session_id": "cc-sid-1",
+                "context": 176000,
+                "ceilings": {"context": 400000, "turns": 400},
+                "window": 1000000,
+                "zone": "clear",
+                "model": "claude-opus-5-5",
+            }),
+        )
+        self.write(
+            os.path.join(adir, "band.json"),
+            json.dumps({
+                "P": None,
+                "P7": 88.0,
+                "until": "2026-12-11T13:00:00Z",
+                "resetsAt": "2026-12-11T13:00:00Z",
+                "window": "none",
+                "running": 2,
+                "subs": {"cc-sid-1": 2},
+            }),
+        )
+        # Non-waiting observer headline stays hidden so status remains one clean line
+        obs_dir = os.path.join(self.state, "agentik-observer")
+        os.makedirs(obs_dir, exist_ok=True)
+        self.write(
+            os.path.join(obs_dir, "headline.json"),
+            json.dumps({"v": 1, "at": 1796533200.0, "fresh_s": 300, "writer": "watch", "line": "0 sessions", "waits": False}),
+        )
+        os.utime(os.path.join(obs_dir, "headline.json"), (1796533200.0, 1796533200.0))
+
+        payload = {
+            "hook_event_name": "Status",
+            "session_id": "cc-sid-1",
+            "cwd": self.repo,
+            "model": {"id": "claude-opus-5-5", "display_name": "Opus"},
+        }
+        self.assertEqual(detect_statusline_host(payload), "claude")
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertNotIn("\n", line)
+        self.assertIn("Agentik · sample-repo · READY · Claude Opus 5.5", line)
+        self.assertIn("ctx ████░░░░ 176k/400k (44% OK)", line)
+        self.assertIn("band conserve (wk 88%,", line)
+        self.assertIn("helpers 2", line)
+        self.assertNotIn("obs ", line)
+        # Never writes Claude sessions into agentik-harness/sessions/
+        self.assertFalse(os.path.exists(os.path.join(state_dir(), "sessions", "cc-sid-1")))
+
+        # Native rate_limits + limited.json + waiting observer alert all stay on one line
+        self.write(os.path.join(sdir, "limited.json"), "{}")
+        self.write(
+            os.path.join(obs_dir, "headline.json"),
+            json.dumps({"v": 1, "at": 1796533200.0, "fresh_s": 300, "writer": "watch", "line": "1 waiting on you", "waits": True}),
+        )
+        os.utime(os.path.join(obs_dir, "headline.json"), (1796533200.0, 1796533200.0))
+        rl_line = render_statusline(
+            {
+                "hook_event_name": "Status",
+                "session_id": "cc-sid-1",
+                "cwd": self.repo,
+                "model": {"id": "claude-sonnet-5-5", "display_name": "Sonnet"},
+                "context_window": {
+                    "context_window_size": 1000000,
+                    "current_usage": {"input_tokens": 330000, "output_tokens": 5000},
+                },
+                "rate_limits": {
+                    "five_hour": {"used_percentage": 14, "resets_at": 1796544000},
+                    "seven_day": {"used_percentage": 22, "resets_at": 1796965200},
+                },
+            },
+            color=False,
+            now=1796533200.0,
+        )
+        self.assertNotIn("\n", rl_line)
+        self.assertIn("LIMITED", rl_line)
+        self.assertIn("Claude Sonnet 5.5", rl_line)
+        self.assertIn("335k/400k (84% CHECKPOINT)", rl_line)
+        self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", rl_line)
+        self.assertIn("obs 1 waiting on you", rl_line)
+
+    def test_statusline_auggie_host_and_hooks(self):
+        aug_payload = {
+            "session_id": "aug-1",
+            "cwd": self.repo,
+            "client": "auggie",
+            "model": "Claude Sonnet 4.5",
+            "usage": {"input_tokens": 28000, "output_tokens": 2000},
+            "credits": {"used_usd": 30, "monthly_limit_usd": 200},
+        }
+        self.assertEqual(detect_statusline_host(aug_payload), "auggie")
+        line = render_statusline(aug_payload, color=False, now=1796533200.0)
+        self.assertNotIn("\n", line)
+        self.assertIn("Agentik · sample-repo · READY · Claude Sonnet 4.5", line)
+        self.assertIn("30k/140k (21% OK)", line)
+        self.assertIn("band steady ($30/$200 mo · 15%)", line)
+
+        # Auggie UserPromptSubmit hook emits single-line systemMessage and zero model context at OK
+        resp_ok = handle_auggie_hook_event(
+            "UserPromptSubmit",
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 35000}},
+        )
+        self.assertTrue(resp_ok["continue"])
+        self.assertIn("BUSY", resp_ok["systemMessage"])
+        self.assertNotIn("\n", resp_ok["systemMessage"])
+        self.assertNotIn("hookSpecificOutput", resp_ok)
+
+        # Crossing 90% of 140k (126k+) adds RESPAWN additionalContext on UserPromptSubmit
+        resp_rs = handle_auggie_hook_event(
+            "UserPromptSubmit",
+            {"session_id": "aug-1", "cwd": self.repo, "usage": {"total_tokens": 130000}},
+        )
+        self.assertIn("RESPAWN", resp_rs["systemMessage"])
+        self.assertIn("RESPAWN", resp_rs["hookSpecificOutput"]["additionalContext"])
+
+        # Auggie PreToolUse blocks direct edits to gated DECISIONS.md
+        self.write(os.path.join(self.repo, ".claude", "edit-gates"), "DECISIONS.md\n")
+        deny = handle_auggie_hook_event(
+            "PreToolUse",
+            {
+                "cwd": self.repo,
+                "tool_name": "save-file",
+                "tool_input": {"path": os.path.join(self.repo, "DECISIONS.md")},
+            },
+        )
+        self.assertFalse(deny["continue"])
+        self.assertEqual(deny["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_sync_wires_claude_statusline_and_auggie_hooks_idempotently(self):
+        cset = os.path.join(self.tmp, "claude-settings.json")
+        aset = os.path.join(self.tmp, "augment-settings.json")
+        self.write(cset, json.dumps({"model": "opus", "tui": "fullscreen"}))
+        self.write(
+            aset,
+            json.dumps({
+                "hooks": {
+                    "PreToolUse": [
+                        {"matcher": "bash", "hooks": [{"type": "command", "command": "/opt/custom/guard.sh"}]}
+                    ]
+                }
+            }),
+        )
+        env = dict(os.environ)
+        env["AGENTIK_CLAUDE_SETTINGS"] = cset
+        env["AGENTIK_AUGGIE_SETTINGS"] = aset
+
+        res_c = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertTrue(res_c["ok"])
+        with open(cset, encoding="utf-8") as fh:
+            cdoc = json.load(fh)
+        self.assertEqual(cdoc["model"], "opus")
+        self.assertEqual(
+            cdoc["statusLine"],
+            {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host claude"},
+        )
+        # Second run is fresh; custom non-agentik statusLine is preserved
+        res_c2 = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertEqual(res_c2["actions"][0]["status"], "fresh")
+        self.write(cset, json.dumps({"statusLine": {"type": "command", "command": "/opt/other/bar"}}))
+        res_c3 = sync_targets(host="claude", repos=[self.repo], env=env)
+        self.assertEqual(res_c3["actions"][0]["status"], "preserved_custom")
+
+        res_a = sync_targets(host="auggie", repos=[self.repo], env=env)
+        self.assertTrue(res_a["ok"])
+        with open(aset, encoding="utf-8") as fh:
+            adoc = json.load(fh)
+        self.assertEqual(
+            adoc["statusLine"],
+            {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host auggie"},
+        )
+        for ev in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"):
+            self.assertIn(ev, adoc["hooks"])
+        # User's custom /opt/custom/guard.sh hook is preserved alongside agentik-harness
+        pre_cmds = [
+            h["command"]
+            for grp in adoc["hooks"]["PreToolUse"]
+            for h in grp.get("hooks", [])
+        ]
+        self.assertIn("/opt/custom/guard.sh", pre_cmds)
+        self.assertTrue(any("agentik-harness hook --host auggie PreToolUse" in c for c in pre_cmds))
+        res_a2 = sync_targets(host="auggie", repos=[self.repo], env=env)
+        self.assertEqual(res_a2["actions"][0]["status"], "fresh")
 
 
 if __name__ == "__main__":

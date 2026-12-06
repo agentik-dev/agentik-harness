@@ -7,7 +7,15 @@ from .agy_assets import auggie_rules_markdown, render_agy_plugin_files
 from .decisions_bridge import sync_agents_md
 from .yaml_lite import find_git_top, load_merged_preferences
 
-__all__ = ["cmd_sync", "default_agy_plugin_dir", "sync_targets"]
+__all__ = [
+    "cmd_sync",
+    "default_agy_plugin_dir",
+    "default_auggie_settings_path",
+    "default_claude_settings_path",
+    "sync_targets",
+]
+
+DEFAULT_LAUNCHER = "~/.local/bin/agentik-harness"
 
 
 def default_agy_plugin_dir(env=None):
@@ -17,6 +25,24 @@ def default_agy_plugin_dir(env=None):
         return os.path.abspath(os.path.expanduser(override))
     home = env.get("HOME") or os.path.expanduser("~")
     return os.path.join(os.path.abspath(home), ".gemini", "config", "plugins", "agentik-agy")
+
+
+def default_claude_settings_path(env=None):
+    env = os.environ if env is None else env
+    override = env.get("AGENTIK_CLAUDE_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".claude", "settings.json")
+
+
+def default_auggie_settings_path(env=None):
+    env = os.environ if env is None else env
+    override = env.get("AGENTIK_AUGGIE_SETTINGS")
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".augment", "settings.json")
 
 
 def _write_if_changed(path, content, dry_run=False):
@@ -34,6 +60,118 @@ def _write_if_changed(path, content, dry_run=False):
         fh.write(content)
     os.replace(tmp, path)
     return "wrote"
+
+
+def _is_agentik_command(cmd_str):
+    return isinstance(cmd_str, str) and "agentik" in cmd_str
+
+
+def _sync_claude_statusline(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False):
+    """Ensure Claude Code `settings.json` configures the unified single-line `statusLine`."""
+    desired = {
+        "type": "command",
+        "command": "%s statusline --host claude" % launcher_cmd,
+    }
+    doc = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                return "unreadable"
+            doc = loaded
+        except (OSError, ValueError):
+            return "unreadable"
+
+    cur = doc.get("statusLine")
+    if isinstance(cur, dict):
+        if cur == desired:
+            return "fresh"
+        if cur.get("command") and not _is_agentik_command(cur.get("command")):
+            return "preserved_custom"
+
+    updated = dict(doc)
+    updated["statusLine"] = desired
+    return _write_if_changed(
+        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
+    )
+
+
+def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
+    cleaned = []
+    for item in event_list if isinstance(event_list, list) else []:
+        if not isinstance(item, dict):
+            cleaned.append(item)
+            continue
+        inner = item.get("hooks")
+        if isinstance(inner, list):
+            kept = [
+                h for h in inner
+                if not (isinstance(h, dict) and _is_agentik_command(h.get("command")))
+            ]
+            if kept:
+                copy_item = dict(item)
+                copy_item["hooks"] = kept
+                cleaned.append(copy_item)
+        elif not _is_agentik_command(item.get("command")):
+            cleaned.append(item)
+
+    entry = {
+        "hooks": [
+            {
+                "type": "command",
+                "command": cmd_str,
+                "timeout": 8000,
+            }
+        ]
+    }
+    if matcher is not None:
+        entry = {"matcher": matcher, "hooks": entry["hooks"]}
+    cleaned.append(entry)
+    return cleaned
+
+
+def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False):
+    """Configure Auggie `settings.json` with the unified single-line status bar and guards."""
+    doc = {}
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if not isinstance(loaded, dict):
+                return "unreadable"
+            doc = loaded
+        except (OSError, ValueError):
+            return "unreadable"
+
+    updated = json.loads(json.dumps(doc))
+    desired_sl = {
+        "type": "command",
+        "command": "%s statusline --host auggie" % launcher_cmd,
+    }
+    cur_sl = updated.get("statusLine")
+    if not (isinstance(cur_sl, dict) and cur_sl.get("command") and not _is_agentik_command(cur_sl.get("command"))):
+        updated["statusLine"] = desired_sl
+
+    hooks = updated.get("hooks")
+    if not isinstance(hooks, dict):
+        hooks = {}
+    for ev in ("SessionStart", "UserPromptSubmit", "Stop"):
+        hooks[ev] = _upsert_auggie_event_hook(
+            hooks.get(ev), "%s hook --host auggie %s" % (launcher_cmd, ev)
+        )
+    hooks["PreToolUse"] = _upsert_auggie_event_hook(
+        hooks.get("PreToolUse"),
+        "%s hook --host auggie PreToolUse" % launcher_cmd,
+        matcher=".*",
+    )
+    updated["hooks"] = hooks
+
+    if updated == doc and os.path.isfile(settings_path):
+        return "fresh"
+    return _write_if_changed(
+        settings_path, json.dumps(updated, indent=2) + "\n", dry_run=dry_run
+    )
 
 
 def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=None):
@@ -62,6 +200,9 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
                 })
 
     if "auggie" in hosts:
+        aug_settings = default_auggie_settings_path(env)
+        aug_st = _sync_auggie_settings(aug_settings, dry_run=dry_run)
+        actions.append({"host": "auggie", "target": aug_settings, "status": aug_st})
         rule_text = auggie_rules_markdown(prefs)
         for r in repos:
             top = find_git_top(r) or r
@@ -78,6 +219,10 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
 
     if "claude" in hosts:
         home = env.get("HOME") or os.path.expanduser("~")
+        csettings = default_claude_settings_path(env)
+        if host == "claude" or os.path.isdir(os.path.dirname(csettings)):
+            cst = _sync_claude_statusline(csettings, dry_run=dry_run)
+            actions.append({"host": "claude", "target": csettings, "status": cst})
         inst_path = os.path.join(home, ".claude", "plugins", "installed_plugins.json")
         actions.append({
             "host": "claude",
@@ -96,11 +241,13 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
 
 def cmd_sync(args, out, err):
     _ = err
+    env = getattr(args, "_env", None)
     res = sync_targets(
         host=args.host,
         repos=args.repos,
         plugin_dir=args.plugin_dir,
         dry_run=args.dry_run,
+        env=env,
     )
     if args.json:
         out.write(json.dumps(res, indent=2) + "\n")

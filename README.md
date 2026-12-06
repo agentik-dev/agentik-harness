@@ -28,9 +28,9 @@ You keep starting each host the native way. `agentik harness sync` translates on
 
 | Host | How you start a session | What runs natively | What `agentik-harness` provides |
 | --- | --- | --- | --- |
-| Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup; shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
-| Antigravity (`agy`) | `agy` or the Antigravity editor directly (no wrapper) | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, four skills) | Hook dispatcher (`hook`), live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
-| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md` and `.augment/rules/agentik.md` | Compiles a compact `<2 KB` `auggie_work` rule file enforcing single-threaded credit discipline, S1-S3 scope cutoff, and a 140K context ceiling |
+| Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup, wires the unified single-line `statusLine` bar into `~/.claude/settings.json`, and shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
+| Antigravity (`agy`) | `agy` or the Antigravity editor directly (no wrapper) | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, four skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
+| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
 
 Nothing requires two hosts to run in the same checkout at the same time.
 All three hosts read the same `DECISIONS.md`, `HANDOFF.md`, `NICE_TO_HAVE.md`, `OPEN-QUESTIONS.md`, `history/sittings/`, and `.agentik/vocabulary.yaml`. A sitting started in Claude Code hands off cleanly to Antigravity or Auggie on the next turn.
@@ -69,8 +69,8 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `ask [N...] [--repo DIR] [--format agy\|claude]` | formats open questions from `OPEN-QUESTIONS.md` into 4-question Antigravity `ask_question` batches or Claude `AskUserQuestion` JSON | nothing in standalone `agy` mode |
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn --charter FILE [--state FILE] [--model M] [--dry-run]` | starts a fresh Antigravity conversation seeded with the sitting charter via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
-| `statusline [--no-color]` | renders the persistent bottom-of-screen TUI banner for Antigravity `/statusline` from `stdin` JSON | `sessions/<cid>/meter.json` |
-| `hook <SessionStart\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity hook handler reading camelCase JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` |
+| `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
+| `hook [--host auto\|agy\|auggie] <SessionStart\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
 | `install-cli [--prefix P] [--force]` | freezes `plugin/lib/` and writes `agentik-harness` and `agentik` under `P/bin` (default `~/.local`) | `P/share/agentik-harness/` and `P/bin/` |
 
@@ -197,7 +197,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.2.0`, rendered `2026-12-06`, `32` unittest cases.
+Status: version `0.2.1`, rendered `2026-12-06`, `35` unittest cases.
 
 | Surface | State |
 | --- | --- |

@@ -33,8 +33,8 @@ HARNESS_ONLY_SUMMARIES = {
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
     "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a clean continuation conversation from a sitting charter",
-    "statusline": "render the dynamic Agentik TUI banner for Antigravity /statusline",
-    "hook": "handle Antigravity SessionStart, PreInvocation, PreToolUse, and Stop hooks",
+    "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
+    "hook": "handle Antigravity and Auggie lifecycle hooks",
 }
 
 SUITE_VERB_SUMMARIES = {
@@ -171,12 +171,22 @@ def build_parser():
     p_respawn.add_argument("--json", action="store_true")
 
     p_sline = subs.add_parser("statusline", help=HARNESS_ONLY_SUMMARIES["statusline"])
+    p_sline.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default="auto")
     p_sline.add_argument("--no-color", action="store_true")
 
     p_hook = subs.add_parser("hook", help=HARNESS_ONLY_SUMMARIES["hook"])
+    p_hook.add_argument("--host", choices=("auto", "agy", "auggie"), default="auto")
     p_hook.add_argument(
         "event",
-        choices=("SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"),
+        choices=(
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreInvocation",
+            "PostInvocation",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+        ),
     )
 
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])

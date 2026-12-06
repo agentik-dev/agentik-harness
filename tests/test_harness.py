@@ -169,6 +169,36 @@ class BandAndMeterTest(HarnessBase):
         self.assertEqual(reserve["max_workers"], 0)
         self.assertGreater(reserve["sleep_seconds"], 18000)
 
+    def test_live_nested_buckets_schema_parses_cleanly(self):
+        nested = {
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "remaining_fraction": 0.97,
+                                    "reset_time": "2026-12-13T01:47:36Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "remaining_fraction": 0.90,
+                                    "reset_time": "2026-12-06T06:47:36Z",
+                                },
+                            ],
+                        }
+                    ]
+                }
+            }
+        }
+        res = classify_band(nested, now=1796533200.0)
+        self.assertTrue(res["source_available"])
+        self.assertEqual(res["band"], "steady")
+        self.assertAlmostEqual(res["used_5h"], 0.10, places=2)
+        self.assertAlmostEqual(res["used_7d"], 0.03, places=2)
+
     def test_context_meter_marks_ok_checkpoint_and_respawn(self):
         tpath = os.path.join(self.tmp, "transcript.jsonl")
         self.write(tpath, "x" * (42 * 4200))  # ~42k tokens

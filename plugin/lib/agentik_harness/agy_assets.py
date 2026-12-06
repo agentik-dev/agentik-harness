@@ -2,10 +2,23 @@
 
 import json
 
+from . import VERSION
+
 __all__ = [
     "auggie_rules_markdown",
     "render_agy_plugin_files",
 ]
+
+LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="agentik-agy">
+<title>agentik-agy</title>
+<g fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+<circle cx="32" cy="16" r="6" fill="#fff"/>
+<circle cx="16" cy="46" r="6" fill="#fff"/>
+<circle cx="48" cy="46" r="6" fill="#fff"/>
+<path d="M32 22 V32 M32 32 L19 41 M32 32 L45 41"/>
+</g>
+</svg>
+"""
 
 
 def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
@@ -23,6 +36,9 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 
     manifest = {
         "name": "agentik-agy",
+        "version": VERSION,
+        "description": "Agentik multi-day unattended pacing, narrative vocabulary, and decision workflows for Antigravity.",
+        "logo": "assets/logo.svg",
         "author": {"name": "Agentik"},
         "homepage": "https://github.com/agentik-dev",
         "repository": "https://github.com/agentik-dev/agentik-harness",
@@ -229,6 +245,7 @@ return json.dumps({"completed": completed, "halted": halted}, indent=2)
 
     return {
         "plugin.json": json.dumps(manifest, indent=2) + "\n",
+        "assets/logo.svg": LOGO_SVG,
         "hooks.json": json.dumps(hooks_doc, indent=2) + "\n",
         "rules/AGENTS.md": rules_md,
         "skills/decisions/SKILL.md": decisions_skill,

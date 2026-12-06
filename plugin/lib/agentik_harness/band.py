@@ -87,7 +87,10 @@ def read_agy_usage(refresh=False, ttl_seconds=180, env=None, now=None):
         except (OSError, ValueError):
             pass
 
-    agy_bin = env.get("AGY_BIN") or shutil.which("agy", path=env.get("PATH"))
+    search_path = env.get("PATH", "")
+    home_bin = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "bin")
+    full_path = "%s:%s" % (search_path, home_bin) if search_path else home_bin
+    agy_bin = env.get("AGY_BIN") or shutil.which("agy", path=full_path)
     if not agy_bin:
         return None, "unavailable"
 
@@ -130,8 +133,13 @@ def _extract_groups(raw):
     groups = data.get("groups") if isinstance(data, dict) else []
     by_id = {}
     for g in groups or []:
-        if isinstance(g, dict) and g.get("id"):
+        if not isinstance(g, dict):
+            continue
+        if g.get("id"):
             by_id[str(g["id"])] = g
+        for b in g.get("buckets") or []:
+            if isinstance(b, dict) and b.get("id"):
+                by_id[str(b["id"])] = b
     return by_id
 
 

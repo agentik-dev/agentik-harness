@@ -50,6 +50,36 @@ def _extract_block(text):
     return b_idx, e_idx, lines
 
 
+def _ensure_hygiene_allow(repo_top):
+    allow_path = os.path.join(repo_top, ".hygiene-allow")
+    if not os.path.isfile(allow_path):
+        return False
+    with open(allow_path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines(keepends=True)
+    claude_idx = None
+    for idx, raw in enumerate(lines):
+        code = raw.split("#", 1)[0].strip()
+        if not code or ":" not in code:
+            continue
+        glob, _sep, groups = code.rpartition(":")
+        glob = glob.strip()
+        names = {g.strip() for g in groups.split(",") if g.strip()}
+        if glob == "AGENTS.md" and "sibling" in names:
+            return False
+        if glob == "CLAUDE.md" and "sibling" in names and claude_idx is None:
+            claude_idx = idx
+    if claude_idx is None:
+        return False
+    if not lines[claude_idx].endswith("\n"):
+        lines[claude_idx] = lines[claude_idx] + "\n"
+    lines.insert(claude_idx + 1, "AGENTS.md: sibling\n")
+    tmp = allow_path + ".tmp.%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("".join(lines))
+    os.replace(tmp, allow_path)
+    return True
+
+
 def _ensure_edit_gate(repo_top, rel_entry):
     gates_path = os.path.join(repo_top, ".claude", "edit-gates")
     existing = ""
@@ -156,11 +186,13 @@ def sync_agents_md(repo_dir, check_only=False, dry_run=False):
             fh.write(new_agents)
         os.replace(tmp, agents_path)
     gated = _ensure_edit_gate(top, "AGENTS.md")
+    hygiene_added = _ensure_hygiene_allow(top)
     return {
         "ok": True,
         "status": "wrote" if stale else "fresh",
         "path": agents_path,
         "gate_added": gated,
+        "hygiene_allow_added": hygiene_added,
     }
 
 

@@ -67,6 +67,21 @@ def _quota_map_to_usage_doc(quota_map):
     return {"command": {"data": {"groups": [{"name": "Antigravity", "buckets": buckets}]}}}
 
 
+def _cache_usage_doc(usage_doc, env=None):
+    if not usage_doc:
+        return
+    sdir = state_dir(env)
+    cache_path = os.path.join(sdir, "agy-usage.json")
+    try:
+        os.makedirs(sdir, exist_ok=True)
+        tmp = cache_path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(usage_doc, fh)
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
 def _extract_exact_tokens(payload):
     cw = payload.get("context_window")
     if not isinstance(cw, dict):
@@ -201,7 +216,9 @@ def render_statusline(payload, color=True, env=None, now=None):
         mark = "OK"
 
     raw_usage = _quota_map_to_usage_doc(payload.get("quota"))
-    if raw_usage is None:
+    if raw_usage is not None:
+        _cache_usage_doc(raw_usage, env=env)
+    else:
         raw_usage, _ = read_agy_usage(refresh=False, ttl_seconds=600, env=env, now=now)
     band_info = classify_band(raw_usage, prefs=prefs, now=now)
 

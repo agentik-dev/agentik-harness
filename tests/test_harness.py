@@ -10,8 +10,14 @@ import unittest
 from unittest import mock
 
 from agentik_harness import VERSION
-from agentik_harness.band import classify_band, collect_band_snapshot, format_band_markdown
+from agentik_harness.band import (
+    classify_band,
+    collect_band_snapshot,
+    format_band_markdown,
+    state_dir,
+)
 from agentik_harness.cli import main as cli_main
+from agentik_harness.decisions_bridge import sync_agents_md
 from agentik_harness.hooks import handle_hook_event
 from agentik_harness.statusline import render_statusline
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
@@ -486,6 +492,74 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("helpers 1/2", line)
         self.assertIn("decisions 1 open", line)
         self.assertNotIn("\u2014", line)
+
+    def test_sync_agents_md_updates_hygiene_allow_idempotently(self):
+        allow_path = os.path.join(self.repo, ".hygiene-allow")
+        initial = (
+            "# allowlist\n"
+            "LICENSE: person\n"
+            "CLAUDE.md: sibling  # rendered contract\n"
+            "DECISIONS.md: sibling\n"
+        )
+        self.write(allow_path, initial)
+
+        chk = sync_agents_md(self.repo, check_only=True)
+        self.assertFalse(chk["ok"])
+        dry = sync_agents_md(self.repo, dry_run=True)
+        self.assertTrue(dry["ok"])
+        with open(allow_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), initial)
+
+        res = sync_agents_md(self.repo)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["hygiene_allow_added"])
+        with open(allow_path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        idx = lines.index("CLAUDE.md: sibling  # rendered contract")
+        self.assertEqual(lines[idx + 1], "AGENTS.md: sibling")
+
+        res_again = sync_agents_md(self.repo)
+        self.assertTrue(res_again["ok"])
+        self.assertFalse(res_again["hygiene_allow_added"])
+        with open(allow_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read().count("AGENTS.md: sibling"), 1)
+
+    def test_statusline_caches_quota_for_band_and_hooks_without_subprocess(self):
+        os.environ.pop("AGENTIK_AGY_USAGE_JSON", None)
+        payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-cache-1",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 12000}},
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.88, "reset_time": "2026-12-06T09:00:00Z"},
+                "gemini-weekly": {"remaining_fraction": 0.96, "reset_time": "2026-12-13T01:00:00Z"},
+            },
+            "agent_state": "idle",
+        }
+        render_statusline(payload, color=False)
+        cache_path = os.path.join(state_dir(), "agy-usage.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        with open(cache_path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        buckets = cached["command"]["data"]["groups"][0]["buckets"]
+        self.assertEqual({b["id"] for b in buckets}, {"gemini-5h", "gemini-weekly"})
+
+        with mock.patch(
+            "agentik_harness.band.subprocess.run",
+            side_effect=AssertionError("unexpected subprocess call"),
+        ):
+            snap = collect_band_snapshot(cwd=self.repo)
+            self.assertEqual(snap["usage_source"], "cache")
+            self.assertEqual(snap["band"]["band"], "steady")
+            self.assertAlmostEqual(snap["band"]["used_5h"], 0.12, places=2)
+            self.assertAlmostEqual(snap["band"]["used_7d"], 0.04, places=2)
+
+            resp = handle_hook_event(
+                "PreInvocation", {"conversationId": "conv-cache-1", "cwd": self.repo}
+            )
+            banner = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("5h 12%", banner)
 
 
 if __name__ == "__main__":

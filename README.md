@@ -50,7 +50,7 @@ agentik harness doctor
 ```text
 $ agentik harness doctor
 ok python: 3.9.6 (/Library/Developer/CommandLineTools/usr/bin/python3)
-ok tool: agentik-harness 0.1.4 (~/.local/bin/agentik-harness)
+ok tool: agentik-harness 0.1.5 (~/.local/bin/agentik-harness)
 ok preferences: layers [default, user, tree], ceiling 350000 tokens
 ok agy-plugin: ~/.gemini/config/plugins/agentik-agy (plugin.json + root hooks.json)
 ok vocabulary: /opt/work/project/.agentik/vocabulary.yaml (11 compiled rules)
@@ -200,7 +200,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.1.4`, rendered `2026-12-05`, `17` unittest cases.
+Status: version `0.1.5`, rendered `2026-12-05`, `19` unittest cases.
 
 | Surface | State |
 | --- | --- |

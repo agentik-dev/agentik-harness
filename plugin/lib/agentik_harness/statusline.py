@@ -18,10 +18,13 @@ from .band import (
     _estimate_transcript_tokens,
     _fmt_duration,
     classify_band,
+    modify_meter,
     parse_iso_epoch,
     read_agy_usage,
     state_dir,
+    valid_conversation_id,
 )
+from .session_loop import bind_launch
 from .yaml_lite import find_git_top, load_merged_preferences
 
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
@@ -229,52 +232,64 @@ def _bar(ratio, width=8):
 
 
 def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=None):
-    if not cid:
-        return
-    sdir = state_dir(env)
-    cdir = os.path.join(sdir, "sessions", cid)
-    mpath = os.path.join(cdir, "meter.json")
-    prev = {}
-    if os.path.isfile(mpath):
-        try:
-            with open(mpath, encoding="utf-8") as fh:
-                prev = json.load(fh)
-        except (OSError, ValueError):
-            prev = {}
-
+    if not cid or not valid_conversation_id(cid):
+        return None
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
     running_subs = [s for s in subagents if isinstance(s, dict) and s.get("status") == "running"]
 
-    doc = {
-        "conversation_id": cid,
-        "conversation_title": payload.get("conversation_title") or prev.get("conversation_title", ""),
-        "workspace": workspace,
-        "model": model_label,
-        "agent_state": payload.get("agent_state") or "idle",
-        "tool_confirmation_pending": bool(payload.get("tool_confirmation_pending", False)),
-        "running_subagents": len(running_subs),
-        "task_count": int(payload.get("task_count") or 0),
-        "estimated_tokens": int(tokens),
-        "ceiling_tokens": int(ceiling),
-        "ratio": round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0,
-        "mark": mark,
-        "last_notified_mark": prev.get("last_notified_mark", "OK"),
-        "last_notified_band": prev.get("last_notified_band", "steady"),
-        "band": band_info.get("band", "steady"),
-        "quota_bucket": band_info.get("bucket", "gemini"),
-        "used_5h": band_info.get("used_5h"),
-        "used_7d": band_info.get("used_7d"),
-        "reset_5h": band_info.get("reset_5h"),
-        "updated_at_epoch": round(time.time(), 3),
-    }
-    try:
-        os.makedirs(cdir, exist_ok=True)
-        tmp = mpath + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, indent=2)
-        os.replace(tmp, mpath)
-    except OSError:
-        pass
+    def merge(prev):
+        # Start from the previous doc (read under the meter lock) so handover, lineage,
+        # and swarm fields written by `respawn` and the hooks survive every refresh.
+        doc = dict(prev)
+        doc.update({
+            "conversation_id": cid,
+            "conversation_title": payload.get("conversation_title") or prev.get("conversation_title", ""),
+            "workspace": workspace,
+            "model": model_label,
+            "agent_state": payload.get("agent_state") or "idle",
+            "tool_confirmation_pending": bool(payload.get("tool_confirmation_pending", False)),
+            "running_subagents": len(running_subs),
+            "task_count": int(payload.get("task_count") or 0),
+            "estimated_tokens": int(tokens),
+            "ceiling_tokens": int(ceiling),
+            "ratio": round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0,
+            "mark": mark,
+            "last_notified_mark": prev.get("last_notified_mark", "OK"),
+            "last_notified_band": prev.get("last_notified_band", "steady"),
+            "band": band_info.get("band", "steady"),
+            "quota_bucket": band_info.get("bucket", "gemini"),
+            "used_5h": band_info.get("used_5h"),
+            "used_7d": band_info.get("used_7d"),
+            "reset_5h": band_info.get("reset_5h"),
+            "updated_at_epoch": round(time.time(), 3),
+        })
+        doc.setdefault("started_at_epoch", doc["updated_at_epoch"])
+        return doc
+
+    return modify_meter(cid, merge, env=env)
+
+
+def handover_segment(meter, env=None):
+    """Return `(text, tone)` for a meter's handover state, or `(None, None)`.
+
+    `tone` is `"handed"`, `"pending"`, or `"unspawned"`. A completed handover
+    renders `HANDED -> agy -r <successor[:8]>`, or `HANDED -> type /exit to switch
+    to <successor[:8]>` under the `agentik harness session` supervisor.
+    """
+    env = os.environ if env is None else env
+    if not isinstance(meter, dict):
+        return None, None
+    succ = str(meter.get("successor_cid") or "").strip()
+    state = str(meter.get("handover_state") or "none")
+    if succ:
+        if env.get("AGENTIK_SUPERVISOR_PID"):
+            return "HANDED -> type /exit to switch to %s" % succ[:8], "handed"
+        return "HANDED -> agy -r %s" % succ[:8], "handed"
+    if state == "written_unspawned":
+        return "HANDOVER unspawned", "unspawned"
+    if state == "requested":
+        return "HANDOVER requested", "pending"
+    return None, None
 
 
 def _observer_alert(env=None, now=None):
@@ -400,7 +415,12 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         raw_usage, prefs=prefs, now=now, model=(model_id or model_label)
     )
     cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
-    _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=env)
+    meter_doc = _persist_live_telemetry(
+        cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=env
+    )
+    handover_txt, handover_tone = handover_segment(meter_doc, env=env)
+    if cid and env.get("AGENTIK_LAUNCH_ID"):
+        bind_launch(cid, workspace=workspace, env=env)
 
     raw_state = str(payload.get("agent_state") or "idle")
     if payload.get("tool_confirmation_pending"):
@@ -452,6 +472,8 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
         "bname": bname,
         "quota_txt": quota_txt,
         "helpers_txt": helpers_txt,
+        "handover_txt": handover_txt,
+        "handover_tone": handover_tone,
     }
 
 
@@ -789,6 +811,12 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
             "band %s" % quota_txt,
         ]
 
+    handover_txt = st.get("handover_txt")
+    if handover_txt:
+        tone = st.get("handover_tone")
+        hcol = CYAN if tone == "handed" else (RED if tone == "unspawned" else YELLOW)
+        # Right after ctx so narrow terminals keep it when the model name drops.
+        parts.insert(5, ("%s%s%s%s" % (BOLD, hcol, handover_txt, RESET)) if color else handover_txt)
     if helpers_txt:
         parts.append(helpers_txt)
     if open_g:

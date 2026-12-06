@@ -1,12 +1,19 @@
 """Usage-window pacing (`steady`, `paced`, `conserve`, `reserve`) and context metering."""
 
+import contextlib
 import datetime
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX hosts run without the meter lock
+    fcntl = None
 
 from .yaml_lite import find_git_top, load_merged_preferences
 
@@ -16,11 +23,15 @@ __all__ = [
     "cmd_band",
     "collect_band_snapshot",
     "format_band_markdown",
+    "modify_meter",
     "parse_iso_epoch",
+    "patch_meter",
     "read_agy_usage",
     "read_meter",
+    "session_dir",
     "state_dir",
     "update_meter",
+    "valid_conversation_id",
 ]
 
 SEVEN_DAYS_SECONDS = 7 * 86400
@@ -53,6 +64,107 @@ def state_dir(env=None):
         home = env.get("HOME") or os.path.expanduser("~")
         base = os.path.join(os.path.abspath(home), ".local", "state")
     return os.path.join(base, "agentik-harness")
+
+
+_SAFE_CID_RE = re.compile(r"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z")
+
+
+def valid_conversation_id(conversation_id):
+    """True for ids safe as one path segment: `[A-Za-z0-9_.-]`, no leading dot, no `..`."""
+    cid = str(conversation_id or "")
+    return bool(_SAFE_CID_RE.match(cid)) and ".." not in cid
+
+
+def session_dir(conversation_id, env=None):
+    """Return `$XDG_STATE_HOME/agentik-harness/sessions/<cid>` (never created here).
+
+    Raises `ValueError` for an id that could leave the sessions folder.
+    """
+    if not valid_conversation_id(conversation_id):
+        raise ValueError("unsafe conversation id %r" % (conversation_id,))
+    return os.path.join(state_dir(env), "sessions", str(conversation_id))
+
+
+@contextlib.contextmanager
+def _locked(sdir):
+    """Hold an exclusive `flock` on `<sdir>/meter.json.lock` (creating `sdir` 0700)."""
+    fd = None
+    try:
+        os.makedirs(sdir, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(sdir, "meter.json.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            os.close(fd)
+        fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def modify_meter(conversation_id, fn, env=None, create=True):
+    """Read, transform with `fn(prev_doc) -> new_doc`, and replace `meter.json` under one lock.
+
+    Every meter writer (statusline, hooks, respawn) goes through here so a refresh
+    can never write back a doc that predates another writer's fields. Returns the new
+    doc, or `None` for an unsafe id, a missing meter with `create` false, or a failed write.
+    """
+    if not valid_conversation_id(conversation_id):
+        return None
+    sdir = session_dir(conversation_id, env)
+    mpath = os.path.join(sdir, "meter.json")
+    if not create and not os.path.isfile(mpath):
+        return None
+    with _locked(sdir):
+        prev = {}
+        if os.path.isfile(mpath):
+            try:
+                with open(mpath, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    prev = loaded
+            except (OSError, ValueError):
+                prev = {}
+        elif not create:
+            return None
+        doc = fn(dict(prev))
+        if not isinstance(doc, dict):
+            return None
+        try:
+            os.makedirs(sdir, mode=0o700, exist_ok=True)
+            tmp = mpath + ".tmp.%d.%d" % (os.getpid(), threading.get_ident())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh, indent=2)
+            os.replace(tmp, mpath)
+        except OSError:
+            return None
+    return doc
+
+
+def patch_meter(conversation_id, updates, env=None, create=True):
+    """Merge `updates` into `sessions/<cid>/meter.json` atomically and return the new doc.
+
+    Keys mapped to `None` are removed. Returns `None` for an unsafe id, when the
+    meter is absent and `create` is false, or when the write fails.
+    """
+    if not conversation_id:
+        return None
+
+    def apply(doc):
+        doc.setdefault("conversation_id", str(conversation_id))
+        for key, val in (updates or {}).items():
+            if val is None:
+                doc.pop(key, None)
+            else:
+                doc[key] = val
+        return doc
+
+    return modify_meter(conversation_id, apply, env=env, create=create)
 
 
 def parse_iso_epoch(ts):
@@ -393,53 +505,51 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         mark = "OK"
 
     cid = conversation_id or (env or os.environ).get("ANTIGRAVITY_CONVERSATION_ID") or "local"
-    sess_dir = os.path.join(state_dir(env), "sessions", cid)
-    meter_path = os.path.join(sess_dir, "meter.json")
-    prev = {}
-    if os.path.isfile(meter_path):
-        try:
-            with open(meter_path, encoding="utf-8") as fh:
-                prev = json.load(fh)
-        except (OSError, ValueError):
-            prev = {}
-
-    doc = dict(prev)
-    doc.update({
+    fields = {
         "conversation_id": cid,
-        "workspace": workspace or prev.get("workspace") or os.getcwd(),
-        "model": model_name or prev.get("model") or "auto",
+        "model": model_name,
         "estimated_tokens": tokens,
         "ceiling_tokens": ceiling,
         "ratio": ratio,
         "mark": mark,
-        "last_notified_mark": prev.get("last_notified_mark", "OK"),
-        "last_notified_band": prev.get("last_notified_band", "steady"),
-        "band": band_name or (band_info or {}).get("band") or prev.get("band", "steady"),
+        "band": band_name or (band_info or {}).get("band"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    })
-    if band_info:
-        doc["quota_bucket"] = band_info.get("bucket") or prev.get("quota_bucket", "gemini")
-        if band_info.get("source_available"):
-            doc["used_5h"] = band_info.get("used_5h")
-            doc["used_7d"] = band_info.get("used_7d")
-            doc["reset_5h"] = band_info.get("reset_5h")
-    try:
-        os.makedirs(sess_dir, exist_ok=True)
-        tmp = meter_path + ".tmp.%d" % os.getpid()
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, indent=2)
-        os.replace(tmp, meter_path)
-    except OSError:
-        pass
+    }
+
+    def merge(prev):
+        doc = dict(prev)
+        doc.update(fields)
+        doc["workspace"] = workspace or prev.get("workspace") or os.getcwd()
+        doc["model"] = model_name or prev.get("model") or "auto"
+        doc["last_notified_mark"] = prev.get("last_notified_mark", "OK")
+        doc["last_notified_band"] = prev.get("last_notified_band", "steady")
+        doc["band"] = fields["band"] or prev.get("band", "steady")
+        doc.setdefault("started_at_epoch", round(time.time(), 3))
+        if band_info:
+            doc["quota_bucket"] = band_info.get("bucket") or prev.get("quota_bucket", "gemini")
+            if band_info.get("source_available"):
+                doc["used_5h"] = band_info.get("used_5h")
+                doc["used_7d"] = band_info.get("used_7d")
+                doc["reset_5h"] = band_info.get("reset_5h")
+        return doc
+
+    if valid_conversation_id(cid):
+        meter_path = os.path.join(session_dir(cid, env), "meter.json")
+        doc = modify_meter(cid, merge, env=env)
+        if doc is None:
+            doc = merge({})
+    else:
+        meter_path = None
+        doc = merge({})
     return doc, meter_path
 
 
 def read_meter(conversation_id=None, env=None):
     env = os.environ if env is None else env
     cid = conversation_id or env.get("ANTIGRAVITY_CONVERSATION_ID")
-    if not cid:
+    if not cid or not valid_conversation_id(cid):
         return None
-    meter_path = os.path.join(state_dir(env), "sessions", cid, "meter.json")
+    meter_path = os.path.join(session_dir(cid, env), "meter.json")
     if not os.path.isfile(meter_path):
         return None
     try:

@@ -1,0 +1,554 @@
+"""`cx2-stop-handover`: Stop predicates, at-most-once latch, /swarm wave guard, stale wakeups, thin guards."""
+
+import json
+import os
+from unittest import mock
+
+from agentik_harness import hooks
+from agentik_harness.agy_assets import render_agy_plugin_files
+from agentik_harness.band import patch_meter, read_meter, session_dir
+from agentik_harness.hooks import evaluate_stop_handover, handle_hook_event, swarm_names
+from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
+from tests.test_harness import SAMPLE_USAGE, HarnessBase
+
+CID = "conv-stop-1"
+SUCC = "conv-succ-9"
+
+
+def board_note(n):
+    return (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+        "[Message] timestamp=2026-12-06T15:31:15Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+        "content=[swarm] new board message #%d\n</SYSTEM_MESSAGE>" % n
+    )
+
+
+def task_note_quoting_board():
+    return (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n"
+        "[Message] timestamp=2026-12-06T16:00:00Z sender=conv/task-9 priority=MESSAGE_PRIORITY_HIGH "
+        "content=Task id \"conv/task-9\" finished with result:\nCommand output:\n"
+        "[Message] timestamp=2026-12-06T15:31:15Z sender=system priority=MESSAGE_PRIORITY_HIGH "
+        "content=[swarm] new board message #1\n[board] the latest message is #7 (you have read up to #4)\n"
+        "</SYSTEM_MESSAGE>"
+    )
+
+
+class HookHandoverBase(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+
+    def seed(self, cid=CID, tokens=320000, **extra):
+        fields = {
+            "estimated_tokens": tokens,
+            "ceiling_tokens": 350000,
+            "mark": "RESPAWN" if tokens >= 315000 else ("CHECKPOINT" if tokens >= 280000 else "OK"),
+            "running_subagents": 0,
+            "workspace": self.repo,
+        }
+        fields.update(extra)
+        return patch_meter(cid, fields)
+
+    def stop_payload(self, cid=CID, **over):
+        p = {
+            "conversationId": cid,
+            "cwd": self.repo,
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        }
+        p.update(over)
+        return p
+
+    def stop(self, cid=CID, **over):
+        return handle_hook_event("Stop", self.stop_payload(cid, **over), host="agy")
+
+    def swarm(self, action, name, cid=CID, error=None, **extra):
+        """PreToolUse, then (unless denied) PostToolUse, as agy runs a swarm call."""
+        args = {"action": action, "name": name}
+        args.update(extra)
+        call = {"conversationId": cid, "cwd": self.repo, "toolCall": {"name": "swarm", "args": args}}
+        pre = handle_hook_event("PreToolUse", call, host="agy")
+        if pre.get("decision") != "deny":
+            post = dict(call)
+            if error:
+                post["error"] = error
+            self.assertEqual(handle_hook_event("PostToolUse", post, host="agy"), {})
+        return pre
+
+    def pre_invocation(self, cid=CID, tpath=None):
+        p = {"conversationId": cid, "cwd": self.repo}
+        if tpath:
+            p["transcriptPath"] = tpath
+        return handle_hook_event("PreInvocation", p, host="agy")
+
+    def write_config(self, text):
+        self.write(os.path.join(self.repo, ".agentik", "config.yaml"), text)
+
+
+class StopHandoverTest(HookHandoverBase):
+
+    def test_fires_once_with_ephemeral_instruction_and_latches(self):
+        self.seed()
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        reason = resp["reason"]
+        handover = os.path.join(session_dir(CID), "handover.md")
+        self.assertIn("RESPAWN (320k/350k tokens)", reason)
+        self.assertIn("`%s`" % handover, reason)
+        self.assertIn("`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`", reason)
+        self.assertIn("`manage_task`", reason)
+        self.assertIn("Run `agentik harness respawn --ephemeral --mode interactive`.", reason)
+        self.assertNotIn("wave-state.json", reason)
+        meter = read_meter(CID)
+        self.assertEqual(meter["handover_state"], "requested")
+        self.assertEqual(meter["handover_mode"], "interactive")
+        self.assertEqual(meter["handover_kind"], "respawn")
+        self.assertIsInstance(meter["handover_requested_at"], float)
+        self.assertTrue(os.path.isfile(os.path.join(session_dir(CID), "handover.latch")))
+
+    def test_each_predicate_blocks_the_handover(self):
+        cases = [
+            ("below-respawn", {"tokens": 250000}, {}),
+            ("termination", {}, {"terminationReason": "USER_CANCELED"}),
+            ("termination", {}, {"terminationReason": "ERROR"}),
+            ("termination", {}, {"terminationReason": "MAX_TOKEN_BUDGET_EXCEEDED"}),
+            ("termination", {}, {"terminationReason": "TERMINAL_CUSTOM_HOOK"}),
+            ("termination", {}, {"error": "boom"}),
+            ("not-idle", {}, {"fullyIdle": False}),
+            ("not-idle", {}, {"fullyIdle": None}),
+            ("not-idle", {"running_subagents": 1}, {}),
+            ("continuation", {}, {"continuationActive": True}),
+            ("latched", {"handover_state": "requested"}, {}),
+            ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
+            ("latched", {"successor_cid": SUCC}, {}),
+            ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
+        ]
+        for idx, (why, meter_over, payload_over) in enumerate(cases):
+            with self.subTest(why=why, idx=idx):
+                cid = "conv-pred-%d" % idx
+                tokens = meter_over.pop("tokens", 320000)
+                meter = self.seed(cid, tokens=tokens, **meter_over)
+                fire, got = evaluate_stop_handover(
+                    self.stop_payload(cid, **payload_over), meter, DEFAULT_PREFERENCES["context"], env={}
+                )
+                self.assertEqual((fire, got), (False, why))
+                self.assertEqual(self.stop(cid, **payload_over)["decision"], "stop")
+                self.assertFalse(os.path.exists(os.path.join(session_dir(cid), "handover.latch")))
+
+    def test_latch_holds_across_later_turns_even_if_meter_is_reset(self):
+        self.seed()
+        self.assertEqual(self.stop()["decision"], "continue")
+        # The owner sends another prompt; continuationActive resets, the turn ends idle again.
+        self.assertEqual(self.stop()["decision"], "stop")
+        # Even a meter rewritten back to `none` cannot re-arm the handover.
+        patch_meter(CID, {"handover_state": "none"})
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.assertEqual(self.stop(continuationActive=True)["decision"], "stop")
+
+    def test_compare_and_set_refuses_a_meter_changed_after_evaluation(self):
+        self.seed(handover_state="completed", successor_cid=SUCC)
+        with mock.patch.object(hooks, "evaluate_stop_handover", return_value=(True, "respawn")):
+            self.assertEqual(self.stop()["decision"], "stop")
+        self.assertEqual(read_meter(CID)["handover_state"], "completed")
+        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+
+    def test_lost_compare_and_set_keeps_the_latch_free(self):
+        # A wave that turned live after evaluation loses the CAS; the latch stays unused.
+        self.seed(swarm_active=True, swarm_worker_names=["w"])
+        with mock.patch.object(hooks, "evaluate_stop_handover", return_value=(True, "respawn")):
+            self.assertEqual(self.stop()["decision"], "stop")
+        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+        patch_meter(CID, {"swarm_active": False, "swarm_worker_names": []})
+        self.assertEqual(self.stop()["decision"], "continue")
+
+    def test_failed_meter_write_returns_the_latch(self):
+        self.seed()
+        with mock.patch.object(hooks, "modify_meter", side_effect=lambda cid, fn, env=None: (fn({}), None)[1]):
+            self.assertEqual(self.stop()["decision"], "stop")
+        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+        self.assertEqual(self.stop()["decision"], "continue")
+
+    def test_unsafe_or_missing_conversation_id_stops(self):
+        self.assertEqual(handle_hook_event("Stop", {"terminationReason": "NO_TOOL_CALL"}, host="agy"),
+                         {"decision": "stop"})
+        self.assertEqual(self.stop("../escape")["decision"], "stop")
+
+    def test_live_charter_from_hygiene_live_and_fresh_mtime(self):
+        sdir = os.path.join(self.repo, "history", "sittings")
+        self.write(os.path.join(sdir, "2026-12-05-9.md"), "# old\n")
+        self.write(os.path.join(sdir, "2026-12-06-10.md"), "# newest\n")
+        self.write(os.path.join(sdir, "2026-12-06-11-other.md"), "# other chain\n")
+        self.write(os.path.join(self.repo, ".hygiene-live"), "# chains\n-\n")
+        os.utime(os.path.join(sdir, "2026-12-05-9.md"), (1, 1))
+        os.utime(os.path.join(sdir, "2026-12-06-11-other.md"), (1, 1))
+        self.assertEqual(hooks.resolve_handover_target(self.repo, {}),
+                         os.path.join(sdir, "2026-12-06-10.md"))
+        self.seed()
+        reason = self.stop()["reason"]
+        charter = os.path.join(sdir, "2026-12-06-10.md")
+        self.assertIn("Update the sitting charter `%s`" % charter, reason)
+        self.assertIn("respawn --charter %s --mode interactive" % charter, reason)
+
+        os.remove(os.path.join(self.repo, ".hygiene-live"))
+        self.assertIsNone(hooks.resolve_handover_target(self.repo, {}))
+        self.assertIsNone(hooks.resolve_handover_target(self.repo, {"started_at_epoch": 2e9}))
+        self.assertEqual(hooks.resolve_handover_target(self.repo, {"started_at_epoch": 100}),
+                         charter)
+
+    def test_unattended_mode_from_env_or_meter(self):
+        self.seed(session_mode="unattended")
+        reason = self.stop()["reason"]
+        self.assertIn("--mode unattended", reason)
+        self.assertIn("the successor resumes `Next act` on its own", reason)
+        os.environ["AGENTIK_SESSION_MODE"] = "interactive"
+        self.seed("conv-env", session_mode="unattended")
+        self.assertIn("--mode interactive", self.stop("conv-env")["reason"])
+
+    def test_interactive_opt_out_keeps_charters_and_unattended(self):
+        self.write_config("context:\n  auto_handover_interactive: false\n")
+        self.seed()
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.seed("conv-loop", session_mode="unattended")
+        self.assertEqual(self.stop("conv-loop")["decision"], "continue")
+        self.write_config("context:\n  auto_handover_unattended: false\n")
+        self.seed("conv-loop2", session_mode="unattended")
+        self.assertEqual(self.stop("conv-loop2")["decision"], "stop")
+
+
+class SwarmWaveGuardTest(HookHandoverBase):
+
+    def test_swarm_names_expand_n_and_tasks(self):
+        self.assertEqual(swarm_names({"name": "w"}), ["w"])
+        self.assertEqual(swarm_names({"name": "w", "n": 3}), ["w-1", "w-2", "w-3"])
+        self.assertEqual(swarm_names({"name": "w", "tasks": ["a", "b"]}), ["w-1", "w-2"])
+        self.assertEqual(swarm_names({"name": "w", "tasks": ["a"]}), ["w-1"])
+        self.assertEqual(swarm_names({}), [])
+
+    def test_roster_tracks_add_and_kill_across_waves(self):
+        self.seed(tokens=100000)
+        self.assertEqual(self.swarm("add", "builder", n=2), {"decision": "ask"})
+        self.assertEqual(self.swarm("add", "verifier"), {"decision": "ask"})
+        meter = read_meter(CID)
+        self.assertEqual(meter["swarm_worker_names"], ["builder-1", "builder-2", "verifier"])
+        self.assertTrue(meter["swarm_active"])
+        self.assertEqual(meter["swarm_waves"], 1)
+        self.swarm("kill", "builder-1")
+        self.swarm("kill", "builder-2")
+        self.assertTrue(read_meter(CID)["swarm_active"])
+        self.swarm("kill", "verifier")
+        meter = read_meter(CID)
+        self.assertFalse(meter["swarm_active"])
+        self.assertEqual(meter["swarm_worker_names"], [])
+        self.assertIn("swarm_wave_closed_at", meter)
+        self.swarm("add", "next")
+        self.assertEqual(read_meter(CID)["swarm_waves"], 2)
+        self.swarm("status", "next")
+        self.assertEqual(read_meter(CID)["swarm_worker_names"], ["next"])
+
+    def test_mid_wave_suppression_then_release_on_close(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "w", n=2)
+        self.seed(tokens=330000)
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.seed(tokens=440000)
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.swarm("kill", "w-1")
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.swarm("kill", "w-2")
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        state = os.path.join(session_dir(CID), "wave-state.json")
+        self.assertIn("`%s`" % state, resp["reason"])
+        self.assertIn("--state %s" % state, resp["reason"])
+        self.assertIn("coordinator epoch 2", resp["reason"])
+
+    def test_wave_boundary_handover_fires_past_cutoff_below_respawn(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "w")
+        self.swarm("kill", "w")
+        self.seed(tokens=250000)
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        self.assertIn("the /swarm wave cutoff (245k) with no live workers", resp["reason"])
+        self.assertEqual(read_meter(CID)["handover_kind"], "wave-boundary")
+        # A non-swarm conversation at 250K stays below RESPAWN and does not hand over.
+        self.seed("conv-plain", tokens=250000)
+        self.assertEqual(self.stop("conv-plain")["decision"], "stop")
+
+    def test_new_wave_blocked_past_cutoff_and_adds_blocked_past_drain(self):
+        self.seed(tokens=250000)
+        resp = self.swarm("add", "w")
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("wave cutoff reached (250k tokens, cutoff 245k)", resp["reason"])
+        self.assertNotIn("swarm_worker_names", read_meter(CID))
+
+        self.seed("conv-live", tokens=100000)
+        self.swarm("add", "w", cid="conv-live")
+        self.seed("conv-live", tokens=250000)
+        self.assertEqual(self.swarm("add", "helper", cid="conv-live"), {"decision": "ask"})
+        self.seed("conv-live", tokens=460000)
+        resp = self.swarm("add", "more", cid="conv-live")
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("drain cap reached (460k tokens, cap 450k)", resp["reason"])
+        self.assertEqual(self.swarm("kill", "w", cid="conv-live"), {"decision": "ask"})
+
+        os.environ["AGENTIK_ALLOW_SWARM_WAVE"] = "1"
+        self.assertEqual(self.swarm("add", "w"), {"decision": "ask"})
+
+    def test_failed_add_leaves_no_phantom_worker(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "dup", error="worker dup already exists")
+        meter = read_meter(CID)
+        self.assertFalse(meter.get("swarm_active"))
+        self.assertFalse(meter.get("swarm_worker_names"))
+        self.assertFalse(meter.get("swarm_waves"))
+        self.seed(tokens=330000)
+        self.assertEqual(self.stop()["decision"], "continue")
+
+    def test_failed_kill_keeps_the_worker(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "w")
+        self.swarm("kill", "w", error="denied by the owner")
+        self.assertEqual(read_meter(CID)["swarm_worker_names"], ["w"])
+
+    def test_live_wave_past_drain_cap_hands_over_and_names_workers(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "w", n=2)
+        self.seed(tokens=455000)
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        self.assertIn("the /swarm drain cap (450k) with workers still live", resp["reason"])
+        self.assertIn("Live workers are still on this board (w-1, w-2)", resp["reason"])
+        self.assertIn("--state ", resp["reason"])
+        self.assertEqual(read_meter(CID)["handover_kind"], "drain-cap")
+
+    def test_denied_first_wave_makes_stop_hand_over_at_the_boundary(self):
+        self.seed(tokens=250000)
+        self.assertEqual(self.swarm("add", "w")["decision"], "deny")
+        self.assertTrue(read_meter(CID)["swarm_wave_denied"])
+        msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("wave boundary past the 245k cutoff", msg)
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        self.assertIn("the /swarm wave cutoff (245k) with no live workers", resp["reason"])
+
+    def test_pre_invocation_cutoff_notice_once_and_drain_every_turn(self):
+        self.seed(tokens=100000)
+        self.swarm("add", "w")
+        self.seed(tokens=250000)
+        msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("/swarm wave cutoff reached (250k tokens, cutoff 245k)", msg)
+        self.assertIn("(w)", msg)
+        self.assertNotIn("wave cutoff", self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"])
+        self.seed(tokens=460000)
+        for _ in range(2):
+            msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("drain cap reached (460k/450k tokens)", msg)
+            self.assertNotIn("respawn --ephemeral", msg)
+        self.swarm("kill", "w")
+        msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("wave boundary past the 245k cutoff", msg)
+
+
+class StaleWakeupTest(HookHandoverBase):
+
+    def transcript(self, records):
+        path = os.path.join(self.tmp, "transcript.jsonl")
+        self.write(path, "".join(json.dumps(r) + "\n" for r in records))
+        return path
+
+    def test_system_wakeup_after_handover_terminates_once(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        tpath = self.transcript([
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 10},
+            {"step_index": 5, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-12T00:00:00Z", "content": "[scheduled] resume Next act"},
+        ])
+        resp = self.pre_invocation(tpath=tpath)
+        self.assertEqual(resp["terminationBehavior"], "terminate")
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertIn("stale scheduled or system wakeup", step["systemMessage"])
+        self.assertIn("cd %s && agy -r %s" % (self.repo, SUCC), step["metadata"]["user_markdown"])
+        # The same record never terminates twice (an owner prompt not yet flushed is preserved).
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+
+    def test_wakeups_without_step_index_are_keyed_by_time(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        for stamp in ("2026-12-12T00:00:00Z", "2026-12-12T01:00:00Z"):
+            tpath = self.transcript([{"type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+                                      "created_at": stamp, "content": "[scheduled] go"}])
+            self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate", stamp)
+            self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+
+    def test_task_notification_quoting_board_text_is_still_stale(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        tpath = self.transcript([
+            {"step_index": 11, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-12T00:00:00Z", "content": task_note_quoting_board()},
+        ])
+        self.assertEqual(self.pre_invocation(tpath=tpath).get("terminationBehavior"), "terminate")
+
+    def test_owner_turns_are_counted_once_per_input(self):
+        self.seed(tokens=100000)
+        for step in (1, 2):
+            tpath = self.transcript([{"step_index": step, "type": "USER_INPUT", "source": "USER",
+                                      "created_at": "2026-12-12T00:00:0%dZ" % step, "content": "hi"}])
+            self.pre_invocation(tpath=tpath)
+            self.pre_invocation(tpath=tpath)
+        self.assertEqual(read_meter(CID)["user_turns"], 2)
+
+    def test_board_wakeups_are_never_terminated(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        tpath = self.transcript([
+            {"step_index": 9, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-12T00:00:00Z", "content": board_note(40)},
+        ])
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+
+    def test_owner_prompt_after_handover_is_kept_with_banner(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        tpath = self.transcript([
+            {"step_index": 7, "type": "USER_INPUT", "source": "USER",
+             "created_at": "2026-12-12T00:00:00Z", "content": "one more thing"},
+        ])
+        resp = self.pre_invocation(tpath=tpath)
+        self.assertNotIn("terminationBehavior", resp)
+        step = resp["injectSteps"][0]["systemMessage"]
+        self.assertIn("already handed over to `%s`" % SUCC, step["systemMessage"])
+        self.assertIn("**Handed over** to `%s`" % SUCC, step["metadata"]["user_markdown"])
+        self.assertIn("```\ncd %s && agy -r %s\n```" % (self.repo, SUCC), step["metadata"]["user_markdown"])
+
+    def test_system_message_older_than_handover_is_not_stale(self):
+        self.seed(handover_state="completed", successor_cid=SUCC, handed_over_at=1796000000.0)
+        tpath = self.transcript([
+            {"step_index": 2, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-01-01T00:00:00Z", "content": "old"},
+        ])
+        self.assertNotIn("terminationBehavior", self.pre_invocation(tpath=tpath))
+
+    def test_unspawned_and_requested_banners(self):
+        self.seed(handover_state="written_unspawned", fallback_command="cd /r && agy -i 'Read x and continue'")
+        md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("no successor started", md)
+        self.assertIn("```\ncd /r && agy -i 'Read x and continue'\n```", md)
+        self.seed("conv-req", handover_state="requested")
+        msg = self.pre_invocation("conv-req")["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("handover was requested at RESPAWN but no successor is recorded", msg)
+
+    def test_respawn_notice_names_both_paths(self):
+        self.seed()
+        msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("agentik harness respawn --charter <charter.md>", msg)
+        self.assertIn("agentik harness respawn --ephemeral", msg)
+
+
+class ThinGuardsTest(HookHandoverBase):
+
+    def pre_tool(self, name, args):
+        return handle_hook_event(
+            "PreToolUse",
+            {"conversationId": CID, "cwd": self.repo, "toolCall": {"name": name, "args": args}},
+            host="agy",
+        )
+
+    def test_off_by_default(self):
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "make check"}), {"decision": "allow"})
+        big = os.path.join(self.repo, "big.txt")
+        self.write(big, "x" * 70000)
+        self.assertEqual(self.pre_tool("read_file", {"Path": big}), {"decision": "ask"})
+        matcher = json.loads(render_agy_plugin_files(DEFAULT_PREFERENCES)["hooks.json"])[
+            "agentik-harness"]["PreToolUse"][0]["matcher"]
+        self.assertIn("|swarm", matcher)
+        self.assertNotIn("read_file", matcher)
+        post = json.loads(render_agy_plugin_files(DEFAULT_PREFERENCES)["hooks.json"])[
+            "agentik-harness"]["PostToolUse"][0]
+        self.assertEqual(post["matcher"], "swarm")
+        self.assertTrue(post["hooks"][0]["command"].endswith("hook PostToolUse"))
+
+    def test_runner_wrap_and_read_bounds_when_on(self):
+        self.write_config("context:\n  thin_orchestrator_guards: true\n")
+        resp = self.pre_tool("run_command", {"CommandLine": "make check 2>&1 | tail -5"})
+        self.assertEqual(resp["decision"], "allow")
+        self.assertEqual(resp["overwrite"]["CommandLine"],
+                         "agentik-harness run-bounded -- sh -c 'make check 2>&1 | tail -5'")
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "agentik-harness run-bounded -- make check"}),
+                         {"decision": "allow"})
+        self.assertEqual(self.pre_tool("run_command", {"CommandLine": "git status"}), {"decision": "allow"})
+        for runner in ("pytest -q", "python3 -m unittest discover", "go test ./...", "make test"):
+            self.assertIn("overwrite", self.pre_tool("run_command", {"CommandLine": runner}), runner)
+
+        big = os.path.join(self.repo, "big.txt")
+        self.write(big, ("x" * 99 + "\n") * 700)
+        resp = self.pre_tool("read_file", {"Path": big})
+        self.assertEqual(resp["decision"], "deny")
+        self.assertIn("big.txt is 68 KB", resp["reason"])
+        self.assertEqual(self.pre_tool("read_file", {"Path": big, "StartLine": 1, "EndLine": 250}), {"decision": "ask"})
+        self.assertEqual(self.pre_tool("read_file", {"Path": big, "StartLine": 1, "EndLine": 251})["decision"],
+                         "deny")
+        small = os.path.join(self.repo, "small.txt")
+        self.write(small, "tiny\n")
+        self.assertEqual(self.pre_tool("read_file", {"Path": small}), {"decision": "ask"})
+        prefs = json.loads(json.dumps(DEFAULT_PREFERENCES))
+        prefs["context"]["thin_orchestrator_guards"] = True
+        matcher = json.loads(render_agy_plugin_files(prefs)["hooks.json"])[
+            "agentik-harness"]["PreToolUse"][0]["matcher"]
+        self.assertTrue(matcher.endswith("|swarm|read_file"))
+
+
+class SwarmWorkerTest(HookHandoverBase):
+
+    def transcript(self, records):
+        path = os.path.join(self.tmp, "worker.jsonl")
+        self.write(path, "".join(json.dumps(r) + "\n" for r in records))
+        return path
+
+    def test_worker_never_hands_over_and_gets_a_board_notice_once_per_step(self):
+        self.seed()
+        tpath = self.transcript([
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-06T15:31:15Z", "content": board_note(1)},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+             "input_tokens": 300000, "cache_read_tokens": 20000, "output_tokens": 10},
+        ])
+        resp = handle_hook_event("Stop", self.stop_payload(transcriptPath=tpath), host="agy")
+        self.assertEqual(resp, {"decision": "stop"})
+        self.assertTrue(read_meter(CID)["swarm_worker"])
+        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+        # Sticky: a later Stop without the board message in the tail still stops.
+        self.assertEqual(self.stop()["decision"], "stop")
+        msg = self.pre_invocation(tpath=tpath)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("in this /swarm worker", msg)
+        self.assertIn("ask @coordinator for a fresh replacement", msg)
+        self.assertNotIn("respawn --ephemeral", msg)
+        again = self.pre_invocation(tpath=tpath)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertNotIn("/swarm worker", again)
+
+    def test_coordinator_with_roster_is_not_a_worker(self):
+        self.seed(tokens=100000)
+        tpath = self.transcript([
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-06T15:31:15Z", "content": board_note(3)},
+        ])
+        self.assertFalse(hooks._is_swarm_worker(CID, tpath, {"swarm_waves": 1}))
+        self.assertTrue(hooks._is_swarm_worker(CID, tpath, {}))
+        # A seen worker that adds and kills its own helpers stays a worker.
+        self.assertTrue(hooks._is_swarm_worker(CID, None, {"swarm_worker": True, "swarm_waves": 2}))
+
+    def test_quoted_board_text_in_a_task_notification_is_not_a_worker(self):
+        self.seed()
+        tpath = self.transcript([
+            {"step_index": 0, "type": "SYSTEM_MESSAGE", "source": "SYSTEM",
+             "created_at": "2026-12-06T16:00:00Z", "content": task_note_quoting_board()},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
+             "input_tokens": 300000, "cache_read_tokens": 20000, "output_tokens": 10},
+        ])
+        resp = handle_hook_event("Stop", self.stop_payload(transcriptPath=tpath), host="agy")
+        self.assertEqual(resp["decision"], "continue")
+        self.assertNotIn("swarm_worker", read_meter(CID))
+        self.assertFalse(hooks._is_board_message(task_note_quoting_board()))
+        self.assertTrue(hooks._is_board_message(board_note(2)))
+        self.assertTrue(hooks._is_board_message(
+            "[board] the latest message is #21 (you have read up to #20). Read anything you missed."))

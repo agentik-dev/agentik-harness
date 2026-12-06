@@ -1,0 +1,398 @@
+"""Respawn handover (`cx1-ephemeral-respawn`): charter, ephemeral, modes, fallback, statusline."""
+
+import json
+import os
+import stat
+import threading
+import time
+from unittest import mock
+
+from agentik_harness import conversations_client as cc
+from agentik_harness.band import (
+    modify_meter,
+    patch_meter,
+    read_meter,
+    session_dir,
+    valid_conversation_id,
+)
+from agentik_harness.statusline import handover_segment, render_statusline
+from tests.test_harness import SAMPLE_USAGE, HarnessBase
+
+PRED = "pred-1234abcd-0000-4000-8000-000000000001"
+SUCC = "succ-5678efgh-0000-4000-8000-000000000002"
+
+HANDOVER_TEXT = (
+    "## Goal\nShip cx1.\n\n## Completed\nTests.\n\n"
+    "## Working tree and branches\nclean on main\n\n## Next act\nReview.\n"
+)
+
+
+class FakeLS(object):
+    """Records ConversationService calls and answers like a live language server."""
+
+    def __init__(self, new_cid=SUCC, fail_create=None, fail_update=None):
+        self.calls = []
+        self.new_cid = new_cid
+        self.fail_create = fail_create
+        self.fail_update = fail_update
+
+    def __call__(self, method, payload, env=None, timeout=10):
+        self.calls.append((method, json.loads(json.dumps(payload))))
+        if method == "GetConversation":
+            return {"metadata": {"projectId": "proj-1"}}, None
+        if method == "CreateConversation":
+            if self.fail_create:
+                return None, self.fail_create
+            return {"conversation": {"id": self.new_cid, "annotations": {"title": payload.get("title")}}}, None
+        if method == "UpdateConversation":
+            if self.fail_update:
+                return None, self.fail_update
+            return {"conversation": {"id": payload["conversationId"]}}, None
+        return {}, None
+
+    def by_method(self, method):
+        return [p for m, p in self.calls if m == method]
+
+
+class RespawnHandoverTest(HarnessBase):
+
+    def setUp(self):
+        super().setUp()
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        os.environ["PWD"] = self.repo
+        self.charter = os.path.join(self.repo, "history", "sittings", "2026-12-06-1.md")
+        self.write(self.charter, "# Sitting\n\n## Next act\nBuild cx2.\n")
+
+    def write_handover(self, cid=PRED, text=HANDOVER_TEXT):
+        path = cc.ephemeral_handover_path(cid)
+        self.write(path, text)
+        return path
+
+    def live_env(self, cid=PRED):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = cid
+        os.environ["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:9"
+        os.environ["ANTIGRAVITY_CSRF_TOKEN"] = "tok"
+
+    # dry-run paths
+
+    def test_charter_dry_run_defaults_to_unattended_next_act_without_writes(self):
+        rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc["dry_run"])
+        self.assertEqual(doc["mode"], "unattended")
+        self.assertEqual(doc["mode_source"], "charter-default")
+        self.assertEqual(doc["source"], "charter")
+        prompt = doc["request"]["prompt"][0]["text"]
+        self.assertIn("execute `Next act`", prompt)
+        self.assertIn("2. Check `agentik harness band`", prompt)
+        self.assertEqual(doc["request"]["tags"], ["agentik", "respawn", "unattended"])
+        self.assertFalse(os.path.isdir(os.path.join(self.state, "agentik-harness", "sessions")))
+
+    def test_charter_declared_interactive_mode_uses_orient_and_park(self):
+        self.write(self.charter, "# Sitting\n\n- **Mode:** interactive\n\n## Next act\nWait.\n")
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual((doc["mode"], doc["mode_source"]), ("interactive", "charter"))
+        prompt = doc["request"]["prompt"][0]["text"]
+        self.assertIn("3-line readiness summary", prompt)
+        self.assertIn("`Loaded from %s`" % PRED[:8], prompt)
+        self.assertIn("Make zero file edits and start zero helpers.", prompt)
+        self.assertEqual(
+            doc["predecessor_update"],
+            {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}},
+        )
+
+    def test_mode_resolution_flag_env_meter_order(self):
+        self.assertEqual(cc.resolve_respawn_mode("unattended", env={}), ("unattended", "flag"))
+        self.assertEqual(
+            cc.resolve_respawn_mode(None, env={"AGENTIK_SESSION_MODE": "unattended"}),
+            ("unattended", "env"),
+        )
+        self.assertEqual(
+            cc.resolve_respawn_mode(None, env={}, meter={"session_mode": "unattended"}),
+            ("unattended", "meter"),
+        )
+        self.assertEqual(cc.resolve_respawn_mode(None, env={}), ("interactive", "default"))
+
+    def test_ephemeral_dry_run_interactive_by_default(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        path = self.write_handover()
+        rc, out, err = self.run_cli("respawn", "--ephemeral", "--dry-run")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertEqual(doc["mode"], "interactive")
+        self.assertEqual(doc["handover_path"], path)
+        self.assertTrue(path.startswith(os.path.join(self.state, "agentik-harness", "sessions", PRED)))
+        self.assertEqual(doc["warnings"], [])
+        self.assertIn(path, doc["request"]["prompt"][0]["text"])
+
+    # refusals
+
+    def test_refuses_without_exactly_one_source(self):
+        rc, _, err = self.run_cli("respawn", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("exactly one of --charter FILE, --ephemeral, or --handover FILE", err)
+        rc2, _, _ = self.run_cli("respawn", "--ephemeral", "--charter", self.charter)
+        self.assertEqual(rc2, 2)
+
+    def test_ephemeral_refuses_without_conversation_id(self):
+        rc, _, err = self.run_cli("respawn", "--ephemeral", "--dry-run")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs the current conversation id", err)
+
+    def test_ephemeral_refuses_missing_handover_with_copy_safe_rerun(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("## Goal, ## Completed, ## Working tree and branches, ## Next act", err)
+        self.assertIn("\n    agentik harness respawn --ephemeral\n", err)
+
+    def test_missing_charter_and_state_refuse(self):
+        rc, _, err = self.run_cli("respawn", "--charter", os.path.join(self.tmp, "nope.md"))
+        self.assertEqual(rc, 2)
+        self.assertIn("does not exist", err)
+        rc2, _, err2 = self.run_cli(
+            "respawn", "--charter", self.charter, "--state", os.path.join(self.tmp, "w.json")
+        )
+        self.assertEqual(rc2, 2)
+        self.assertIn("state file", err2)
+
+    def test_validate_handover_warns_on_size_and_headings(self):
+        path = self.write_handover(text="## Goal\n" + ("x" * 5000) + "\n")
+        warns = cc.validate_handover(path)
+        self.assertTrue(any("above the 4096 B bound" in w for w in warns))
+        self.assertTrue(any("## Next act" in w for w in warns))
+        self.assertEqual(cc.validate_handover(self.write_handover()), [])
+
+    # live paths against a mocked ConversationService
+
+    def test_ephemeral_interactive_live_links_meters_and_tags_predecessor(self):
+        self.live_env()
+        path = self.write_handover()
+        os.chmod(path, 0o644)
+        patch_meter(PRED, {"model": "Gemini 4 Carbon", "workspace": self.repo, "estimated_tokens": 320000})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("respawn: started interactive successor %s" % SUCC, out)
+        self.assertIn("\n    cd %s && agy -r %s\n" % (self.repo, SUCC), out)
+        self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+        create = fake.by_method("CreateConversation")[0]
+        self.assertEqual(create["tags"], ["agentik", "respawn", "interactive"])
+        self.assertEqual(create["projectId"], "proj-1")
+        self.assertIn("3-line readiness summary", create["prompt"][0]["text"])
+        self.assertIn(path, create["prompt"][0]["text"])
+        update = fake.by_method("UpdateConversation")[0]
+        self.assertEqual(update, {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}})
+
+        pred = read_meter(PRED)
+        self.assertEqual(pred["handover_state"], "completed")
+        self.assertEqual(pred["successor_cid"], SUCC)
+        self.assertEqual(pred["handover_path"], path)
+        self.assertEqual(pred["handover_mode"], "interactive")
+        self.assertIsInstance(pred["handed_over_at"], float)
+        self.assertEqual(pred["estimated_tokens"], 320000)
+        succ = read_meter(SUCC)
+        self.assertEqual(succ["predecessor_cid"], PRED)
+        self.assertEqual(succ["workspace"], self.repo)
+        self.assertEqual(succ["model"], "Gemini 4 Carbon")
+        self.assertEqual(succ["handover_state"], "none")
+        self.assertEqual(succ["session_mode"], "interactive")
+
+    def test_unattended_charter_live_archives_and_reports_json(self):
+        self.live_env()
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli(
+                "respawn", "--charter", self.charter, "--mode", "unattended", "--archive", "--json"
+            )
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["successor_cid"], SUCC)
+        self.assertEqual(doc["mode"], "unattended")
+        self.assertEqual(doc["attach_command"], "cd %s && agy -r %s" % (self.repo, SUCC))
+        create = fake.by_method("CreateConversation")[0]
+        self.assertIn("execute `Next act`", create["prompt"][0]["text"])
+        self.assertIn("Predecessor conversation: `%s`" % PRED, create["prompt"][0]["text"])
+        update = fake.by_method("UpdateConversation")[0]
+        self.assertTrue(update["annotations"]["archived"])
+        self.assertEqual(read_meter(PRED)["handover_path"], os.path.abspath(self.charter))
+        self.assertEqual(read_meter(SUCC)["session_mode"], "unattended")
+
+    def test_tag_failure_is_a_warning_not_a_failure(self):
+        self.live_env()
+        self.write_handover()
+        fake = FakeLS(fail_update="HTTP 500: boom")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("could not tag %s handed-over" % PRED, err)
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    def test_unreachable_language_server_keeps_handover_and_prints_fallback(self):
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = PRED
+        os.environ.pop("ANTIGRAVITY_LS_ADDRESS", None)
+        path = self.write_handover()
+        rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("ConversationService unavailable", err)
+        self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
+        self.assertIn("start the successor yourself:\n    cd ", out)
+        self.assertIn("agy -i 'Read %s and continue'" % path, out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertEqual(meter["handover_path"], path)
+        self.assertNotIn("successor_cid", meter)
+        self.assertIn("agy -i", meter["fallback_command"])
+
+    def test_http_refusal_fallback_json_and_retry_clears_error(self):
+        self.live_env()
+        path = self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(fail_create="HTTP 403: sandbox")):
+            rc, out, _ = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 2)
+        doc = json.loads(out)
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["handover_state"], "written_unspawned")
+        self.assertEqual(doc["source_path"], path)
+        with mock.patch.object(cc, "call_conversation_service", FakeLS()):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc2, 0, err2)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertNotIn("fallback_command", meter)
+        self.assertNotIn("handover_error", meter)
+
+    def test_second_respawn_refuses_without_force(self):
+        self.live_env()
+        self.write_handover()
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC, "workspace": self.repo})
+        fake = FakeLS(new_cid="succ-other")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+            self.assertEqual(rc, 2)
+            self.assertIn("already handed over to %s" % SUCC, err)
+            self.assertIn("\n    cd %s && agy -r %s\n" % (self.repo, SUCC), err)
+            self.assertEqual(fake.by_method("CreateConversation"), [])
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral", "--force")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(read_meter(PRED)["successor_cid"], "succ-other")
+
+    # id safety and meter locking
+
+    def test_unsafe_conversation_ids_are_refused_and_never_leave_xdg(self):
+        evil = os.path.join(self.tmp, "evil")
+        rel = os.path.relpath(evil, os.path.join(self.state, "agentik-harness", "sessions"))
+        self.write(os.path.join(evil, "handover.md"), HANDOVER_TEXT)
+        for bad in (rel, "../x", "a/b", ".hidden", "a..b", ""):
+            self.assertFalse(valid_conversation_id(bad), bad)
+        with self.assertRaises(ValueError):
+            session_dir(rel)
+        self.assertIsNone(patch_meter(rel, {"x": 1}))
+        self.assertIsNone(read_meter(rel))
+        rc, _, err = self.run_cli("respawn", "--ephemeral", "--conversation-id", rel)
+        self.assertEqual(rc, 2)
+        self.assertIn("not a safe id", err)
+        self.assertFalse(os.path.exists(os.path.join(evil, "meter.json")))
+        self.assertNotEqual(stat.S_IMODE(os.stat(os.path.join(evil, "handover.md")).st_mode), 0o600)
+
+    def test_unsafe_successor_id_from_server_is_not_written(self):
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid="../../escape")):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("unsafe conversation id", err)
+        self.assertEqual(read_meter(PRED)["handover_state"], "written_unspawned")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "escape")))
+
+    def test_session_dir_is_private(self):
+        patch_meter(PRED, {"x": 1})
+        self.assertEqual(stat.S_IMODE(os.stat(session_dir(PRED)).st_mode), 0o700)
+
+    def test_concurrent_meter_writers_never_lose_fields(self):
+        patch_meter(PRED, {"estimated_tokens": 1})
+        errors = []
+
+        def refresher(i):
+            # A statusline-style read-merge-replace with a slow merge step.
+            def merge(prev):
+                time.sleep(0.002)
+                prev["estimated_tokens"] = i
+                return prev
+            try:
+                for _ in range(5):
+                    modify_meter(PRED, merge)
+            except Exception as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        def writer(i):
+            patch_meter(PRED, {"field_%d" % i: i})
+
+        threads = [threading.Thread(target=refresher, args=(i,)) for i in range(4)]
+        threads += [threading.Thread(target=writer, args=(i,)) for i in range(12)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        meter = read_meter(PRED)
+        for i in range(12):
+            self.assertEqual(meter.get("field_%d" % i), i)
+
+    # statusline surfacing
+
+    def _status_payload(self, cid=PRED):
+        return {
+            "cwd": self.repo,
+            "conversation_id": cid,
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 320000, "output_tokens": 1000}},
+            "agent_state": "idle",
+        }
+
+    def test_statusline_renders_handed_segment_and_keeps_lineage(self):
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC, "predecessor_cid": "older"})
+        line = render_statusline(self._status_payload(), color=False, now=1796533200.0)
+        self.assertIn("RESPAWN) · HANDED -> agy -r %s · band" % SUCC[:8], line)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["successor_cid"], SUCC)
+        self.assertEqual(meter["predecessor_cid"], "older")
+        self.assertEqual(meter["estimated_tokens"], 321000)
+
+        colored = render_statusline(self._status_payload(), color=True, now=1796533200.0)
+        self.assertIn("\033[1m\033[36mHANDED -> agy -r %s" % SUCC[:8], colored)
+        os.environ["NO_COLOR"] = "1"
+        self.assertEqual(render_statusline(self._status_payload(), color=True, now=1796533200.0), line)
+
+    def test_statusline_supervisor_and_pending_states(self):
+        meter = {"handover_state": "completed", "successor_cid": SUCC}
+        self.assertEqual(
+            handover_segment(meter, env={"AGENTIK_SUPERVISOR_PID": "42"}),
+            ("HANDED -> type /exit to switch to %s" % SUCC[:8], "handed"),
+        )
+        self.assertEqual(handover_segment({"handover_state": "requested"}, env={}),
+                         ("HANDOVER requested", "pending"))
+        self.assertEqual(handover_segment({"handover_state": "written_unspawned"}, env={}),
+                         ("HANDOVER unspawned", "unspawned"))
+        self.assertEqual(handover_segment({"handover_state": "none"}, env={}), (None, None))
+        self.assertEqual(handover_segment(None, env={}), (None, None))
+
+    def test_statusline_without_handover_is_unchanged(self):
+        line = render_statusline(self._status_payload("plain-cid"), color=False, now=1796533200.0)
+        self.assertNotIn("HANDED", line)
+        self.assertNotIn("HANDOVER", line)
+
+    def test_narrow_statusline_keeps_handed_segment(self):
+        patch_meter(PRED, {"handover_state": "completed", "successor_cid": SUCC})
+        payload = self._status_payload()
+        payload["terminal_width"] = 100
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertIn("HANDED -> agy -r %s" % SUCC[:8], line)
+        self.assertNotIn("Gemini 4 Carbon", line)

@@ -68,7 +68,9 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `render [--repo DIR] [--check] [--agents-md]` | runs `agentik decisions render` when installed and keeps `AGENTS.md` and `.claude/edit-gates` synchronized with `CLAUDE.md` | `CLAUDE.md`, `AGENTS.md`, `.claude/edit-gates` (nothing under `--check`) |
 | `ask [N...] [--repo DIR] [--format agy\|claude]` | formats open questions from `OPEN-QUESTIONS.md` into 4-question Antigravity `ask_question` batches or Claude `AskUserQuestion` JSON | nothing in standalone `agy` mode |
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
-| `respawn --charter FILE [--state FILE] [--model M] [--dry-run]` | starts a fresh Antigravity conversation seeded with the sitting charter via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
+| `respawn (--charter FILE \| --ephemeral \| --handover FILE) [--mode interactive\|unattended] [--state FILE] [--archive] [--force] [--dry-run] [--json]` | starts a successor conversation via `ConversationService/CreateConversation` (orient-and-park or `Next act` prompt), tags the predecessor `handed-over`, and links both in `meter.json`; an unreachable server keeps the handover and prints a fallback launch line | new local conversation and `sessions/<cid>/meter.json` (nothing under `--dry-run`) |
+| `run-bounded [--max-bytes N] [--head N] [--tail N] [--label L] -- CMD...` | runs a noisy command, spills its merged output to a log, and prints at most 4,096 B, keeping the command's exit code | `sessions/<cid>/logs/<step>-<slug>.log` (0600) |
+| `session [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [-- AGY-ARGS]` | runs `agy` on the terminal and, after a handover, starts `agy -r <successor_cid>` in the same pane on `/exit` (or after a quiet settle under `--auto-rotate`) | `launches/<launch_id>.json` |
 | `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
 | `hook [--host auto\|agy\|auggie] <SessionStart\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
@@ -94,6 +96,9 @@ agentik harness ask --format agy                     # emit Antigravity ask_ques
 agentik harness render --check                       # verify CLAUDE.md and AGENTS.md are both fresh
 agentik harness spawn --title "Orientation" -f brief.md
 agentik harness respawn --charter history/sittings/2026-12-05-1.md
+agentik harness respawn --ephemeral --mode interactive  # hand over from $XDG_STATE_HOME/.../handover.md
+agentik harness run-bounded -- make check              # 4 KB summary, full log on disk
+agentik harness session --model pro                    # agy that switches panes on /exit after handover
 # inside any agy CLI session, turn on the live bottom banner:
 #   /statusline ~/.local/bin/agentik-harness statusline
 ```
@@ -152,14 +157,15 @@ On 1M Antigravity context windows, `agentik-harness` enforces a `350,000`-token 
 
 - **`OK` (< 280K tokens / 80%):** `SessionStart` and `PreInvocation` emit the inline UI banner via `metadata.user_markdown` (`**Agentik** · band \`steady\` (5h 10% · wk 3%, reset 3h01m) · ctx \`42k/350k\` (12%) · gate \`0 open\` · decisions \`0 open\``) with an empty model `systemMessage`, costing zero prompt tokens.
 - **`CHECKPOINT` (280K tokens / 80%):** injects a concise model notice to finish the current packet and update `Done-ness`, `Handover`, and `Next act` in the sitting charter.
-- **`RESPAWN` (315K tokens / 90%):** instructs the agent to commit the charter by explicit path and call `agentik harness respawn --charter <file>`, which posts to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/CreateConversation` to continue in a clean window.
+- **`RESPAWN` (315K tokens / 90%):** when a non-swarm turn ends idle, `Stop` returns `continue` once (latched in `meter.json`) so the agent updates the sitting charter, or writes `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` when there is none, and runs `agentik harness respawn`; interactive successors orient and park, unattended ones run `Next act`, and the statusline shows `HANDED -> agy -r <successor>`.
+- **`/swarm` coordinators:** past 245K tokens a new wave is refused and the coordinator hands over at the wave boundary; while workers are live, `Stop` waits up to a 450K drain cap. Worker conversations never hand over on their own.
 
 ## What sync writes for Antigravity and Auggie
 
 `agentik harness sync --host agy` populates `~/.gemini/config/plugins/agentik-agy/`:
 
 - `plugin.json` and `assets/logo.svg`: native Antigravity plugin manifest validated by `agy plugin validate --strict`.
-- `hooks.json` (placed at the plugin root, as Antigravity requires for native plugins): wires `SessionStart`, `PreInvocation`, `PreToolUse`, and `Stop` to `~/.local/bin/agentik-harness hook <Event>`. Because non-zero hook exits fail open in Antigravity, `PreToolUse` always exits `0` and emits `{"decision": "deny", "reason": "..."}` to block direct edits to `.claude/edit-gates` files (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`), `ask_question` calls that violate `.agentik/vocabulary.yaml` or contain em-dashes, and `run_command` lines matching `command_guards`.
+- `hooks.json` (placed at the plugin root, as Antigravity requires for native plugins): wires `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse` (`swarm` roster), and `Stop` to `~/.local/bin/agentik-harness hook <Event>`. Because non-zero hook exits fail open in Antigravity, `PreToolUse` always exits `0` and emits `{"decision": "deny", "reason": "..."}` to block direct edits to `.claude/edit-gates` files (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`), `ask_question` calls that violate `.agentik/vocabulary.yaml` or contain em-dashes, and `run_command` lines matching `command_guards`.
 - `rules/AGENTS.md`: the concise operating contract compiled from your active `preferences.yaml` numbers.
 - `skills/{cli-ux,decisions,respeak,session,unattended}/SKILL.md` and `skills/unattended/scripts/orchestrate.py`: progressive-disclosure runbooks plus a `run_workflow` script that checks `agentik-harness band --json --refresh` before each packet.
 
@@ -169,7 +175,7 @@ For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `C
 
 Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 floor) with a cleared environment and temp `HOME`, `XDG_CONFIG_HOME`, and `XDG_STATE_HOME`:
 
-| Class in [tests/test_harness.py](/tests/test_harness.py) and [tests/test_suite_plane.py](/tests/test_suite_plane.py) | What it pins |
+| Class in [tests/](/tests/) | What it pins |
 | --- | --- |
 | `YamlAndLayersTest` | nested maps, lists, multiline `>-` blocks, and five-layer preference precedence |
 | `BandAndMeterTest` | `steady`, `paced`, `conserve`, and `reserve` transitions, `claude` (`3p-*`) vs `gemini` model bucket routing, live nested `buckets[]` schema, sleep math, and `OK` / `CHECKPOINT` / `RESPAWN` marks |
@@ -178,6 +184,10 @@ Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 
 | `SyncDualRenderAndPlugTest` | `sync --host all`, dual `AGENTS.md` block sync, standalone `ask --format agy`, `respawn --dry-run`, and `agentik.{describe,config,doctor}/1` schemas |
 | `HostDetectionAndSetupTest` | `./setup --dry-run` and `--yes` on Antigravity-only, Auggie-only, and Claude Code hosts without requiring `claude` on `PATH` |
 | `StatusConfigDoctorInboxAndVerbsTest` | unified cross-tool + Antigravity `status`, `config`, `inbox`, `init`, `records`, `scrub`, `completion`, and top-level `agentik` dispatch |
+| `RespawnHandoverTest` | `--charter`, `--ephemeral`, and `--handover` sources, `--mode` resolution, mocked `ConversationService`, unreachable-server fallback, safe ids, locked meter writes, and the `HANDED` statusline |
+| `StopHandoverTest`, `SwarmWaveGuardTest`, `StaleWakeupTest`, `SwarmWorkerTest`, `ThinGuardsTest` | every `Stop` predicate, the at-most-once latch, roster tracking, 245K and 450K guards, stale-wakeup termination, worker exemption, and opt-in guards |
+| `RunBoundedTest` | spill fidelity, the byte cap, and exit-code preservation |
+| `SessionLoopTest` | fake `agy` children: launch binding, flag stripping, clean exit with and without a successor, `termios` restore on `SIGTERM`, auto-rotate, and the 24 h cap |
 
 `make check` runs under `scripts/bounded`, in order: `test` (3.12 and 3.9 floor), `lint` (`compileall` and `scripts/readme-top`), `doclint` (`scripts/doclint` and `scripts/recordlint`), `hygiene` (`vendored.sha256`, `doclint` sha256, and `scripts/hygiene`), `plugin-version-check`, `descriptions`, `decisions` (`render --check` on both `CLAUDE.md` and `AGENTS.md`), `rendered.sha256` freshness, and the tracked em-dash check.
 
@@ -197,7 +207,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.2.2`, rendered `2026-12-06`, `35` unittest cases.
+Status: version `0.2.3`, rendered `2026-12-06`, `115` unittest cases.
 
 | Surface | State |
 | --- | --- |
@@ -206,6 +216,8 @@ Status: version `0.2.2`, rendered `2026-12-06`, `35` unittest cases.
 | Smooth 5h + weekly pacing (`band`) and 350K context meter | Working |
 | Zero-token project vocabulary check (`vocabulary`) | Working |
 | Native Antigravity lifecycle hooks (`hook`) and `ConversationService` `respawn` | Working |
+| At-most-once `Stop` handover, `/swarm` wave guard, and `run-bounded` | Working |
+| Same-pane terminal supervisor (`session`) | Working |
 | Suite plug (`describe`, `describe config`, `doctor`, `install-cli`) | Working |
 
 The decisions in force are in [DECISIONS.md](/DECISIONS.md), rendered into [CLAUDE.md](/CLAUDE.md) and [AGENTS.md](/AGENTS.md).

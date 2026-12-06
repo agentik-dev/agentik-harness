@@ -10,6 +10,8 @@ from .conversations_client import cmd_respawn, cmd_spawn
 from .decisions_bridge import cmd_ask, cmd_render
 from .hooks import cmd_hook
 from .plug import cmd_describe
+from .run_bounded import cmd_run_bounded
+from .session_loop import cmd_session
 from .statusline import cmd_statusline
 from .sync import cmd_sync
 from .vocabulary import cmd_vocabulary
@@ -32,9 +34,11 @@ HARNESS_ONLY_SUMMARIES = {
     "render": "lint DECISIONS.md and synchronize CLAUDE.md and AGENTS.md",
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
     "spawn": "start a new Antigravity conversation via ConversationService",
-    "respawn": "start a clean continuation conversation from a sitting charter",
+    "respawn": "start a successor conversation from a sitting charter or an out-of-tree handover",
     "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
     "hook": "handle Antigravity and Auggie lifecycle hooks",
+    "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
+    "session": "run agy on this terminal and switch the pane to its successor after a handover",
 }
 
 SUITE_VERB_SUMMARIES = {
@@ -101,6 +105,8 @@ HARNESS_ONLY_VERBS = {
     "respawn": cmd_respawn,
     "statusline": cmd_statusline,
     "hook": cmd_hook,
+    "run-bounded": cmd_run_bounded,
+    "session": cmd_session,
 }
 
 VERBS = dict(HARNESS_ONLY_VERBS)
@@ -160,13 +166,40 @@ def build_parser():
     p_spawn.add_argument("--dry-run", action="store_true")
     p_spawn.add_argument("--json", action="store_true")
 
-    p_respawn = subs.add_parser("respawn", help=HARNESS_ONLY_SUMMARIES["respawn"])
-    p_respawn.add_argument("--charter", required=True)
-    p_respawn.add_argument("--state", default=None)
+    p_respawn = subs.add_parser(
+        "respawn",
+        help=HARNESS_ONLY_SUMMARIES["respawn"],
+        description=(
+            "Start a successor conversation via ConversationService. Pass exactly one source: "
+            "--charter (repo sitting charter), --ephemeral ($XDG_STATE_HOME/agentik-harness/"
+            "sessions/<cid>/handover.md, no git noise), or --handover FILE. Exit 0 started, "
+            "2 refused or ConversationService unavailable (handover kept, fallback line printed)."
+        ),
+    )
+    p_src = p_respawn.add_mutually_exclusive_group()
+    p_src.add_argument("--charter", default=None, metavar="FILE", help="sitting charter to resume from")
+    p_src.add_argument(
+        "--ephemeral", action="store_true",
+        help="resume from the out-of-tree handover.md under $XDG_STATE_HOME for this conversation",
+    )
+    p_src.add_argument("--handover", default=None, metavar="FILE", help="explicit handover file")
+    p_respawn.add_argument(
+        "--mode", choices=("interactive", "unattended"), default=None,
+        help=("interactive: orient-and-park successor; unattended: successor runs Next act "
+              "(default: $AGENTIK_SESSION_MODE, then the predecessor meter's session_mode, then "
+              "the charter's Mode line, else unattended for charters and interactive for handovers)"),
+    )
+    p_respawn.add_argument("--state", default=None, metavar="FILE", help="structured state (wave-state.json)")
+    p_respawn.add_argument("--conversation-id", default=None, metavar="CID",
+                           help="predecessor id (default: $ANTIGRAVITY_CONVERSATION_ID)")
+    p_respawn.add_argument("--repo", default=None, metavar="DIR", help="repo for the attach line")
     p_respawn.add_argument("--title", default=None)
-    p_respawn.add_argument("--model", default="pro")
+    p_respawn.add_argument("--model", default=None, help="successor model (default: pro)")
     p_respawn.add_argument("--project-id", default=None)
     p_respawn.add_argument("--environment-id", default=None)
+    p_respawn.add_argument("--archive", action="store_true", help="also archive the predecessor")
+    p_respawn.add_argument("--force", action="store_true",
+                           help="start another successor even if one is recorded")
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 
@@ -189,6 +222,47 @@ def build_parser():
         ),
     )
 
+    p_rb = subs.add_parser(
+        "run-bounded",
+        help=HARNESS_ONLY_SUMMARIES["run-bounded"],
+        description=(
+            "Run CMD with stdout and stderr merged into $XDG_STATE_HOME/agentik-harness/sessions/"
+            "<cid>/logs/<step>-<slug>.log and print a bounded summary (exit, wall time, totals, "
+            "first and last lines, failure lines, log path). Exits with CMD's exit code."
+        ),
+    )
+    p_rb.add_argument("--max-bytes", type=int, default=None, metavar="N",
+                      help="stdout cap (default: $AGENTIK_BOUNDED_MAX_BYTES, then "
+                           "context.bounded_output_max_bytes, else 4096)")
+    p_rb.add_argument("--head", type=int, default=15, metavar="N", help="first lines kept (15)")
+    p_rb.add_argument("--tail", type=int, default=35, metavar="N", help="last lines kept (35)")
+    p_rb.add_argument("--label", default=None, help="log file slug (default: from CMD)")
+    p_rb.add_argument("--conversation-id", default=None, metavar="CID",
+                      help="log under this session (default: $ANTIGRAVITY_CONVERSATION_ID or local)")
+    p_rb.add_argument("argv", nargs=argparse.REMAINDER, metavar="-- CMD")
+
+    p_sess = subs.add_parser(
+        "session",
+        help=HARNESS_ONLY_SUMMARIES["session"],
+        description=(
+            "Run agy directly on this terminal. When the conversation hands over (meter.json "
+            "successor_cid) and agy exits 0 (/exit), restore the terminal and start "
+            "`agy -r <successor_cid>` in the same pane with the same --model/--mode/... flags. "
+            "Exits with agy's exit code."
+        ),
+    )
+    p_sess.add_argument("--auto-rotate", action="store_true",
+                        help="also switch hands-free after the handover sits idle (default: "
+                             "context.auto_rotate_tui)")
+    p_sess.add_argument("--headless", action="store_true",
+                        help="print-mode loop: hop to the successor after each clean exit")
+    p_sess.add_argument("--quiet-seconds", type=float, default=None, metavar="N",
+                        help="idle settle before an automatic switch (default 30)")
+    p_sess.add_argument("--max-rotations", type=int, default=None, metavar="N",
+                        help="rotations allowed per 24 h (default 12)")
+    p_sess.add_argument("--agy", default=None, metavar="BIN", help="agy binary (default: $AGY_BIN or PATH)")
+    p_sess.add_argument("agy_args", nargs=argparse.REMAINDER, metavar="-- AGY-ARGS")
+
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")
     p_desc.add_argument("--json", action="store_true")
@@ -203,6 +277,42 @@ def _first_positional(argv):
         if not arg.startswith("-") or arg == "-":
             return arg
     return None
+
+
+def _insert_passthrough_separator(argv):
+    """For `session` and `run-bounded`, put `--` before the first word that is not our own flag.
+
+    So `agentik harness session --model pro` passes `--model pro` to agy rather than
+    failing as an unknown option.
+    """
+    own = {
+        "session": ({"--auto-rotate", "--headless", "-h", "--help"},
+                    {"--quiet-seconds", "--max-rotations", "--agy"}),
+        "run-bounded": ({"-h", "--help"},
+                        {"--max-bytes", "--head", "--tail", "--label", "--conversation-id"}),
+    }
+    try:
+        idx = argv.index(_first_positional(argv))
+    except ValueError:
+        return argv
+    verb = argv[idx]
+    if verb not in own or "--" in argv[idx + 1:]:
+        return argv
+    bare, valued = own[verb]
+    i = idx + 1
+    while i < len(argv):
+        word = argv[i]
+        if word in bare:
+            i += 1
+        elif word in valued:
+            i += 2
+        elif any(word.startswith(v + "=") for v in valued):
+            i += 1
+        else:
+            break
+    if i >= len(argv):
+        return argv
+    return argv[:i] + ["--"] + argv[i:]
 
 
 def main(argv=None, out=None, err=None, env=None):
@@ -220,6 +330,8 @@ def main(argv=None, out=None, err=None, env=None):
         argv = [argv[1], "--help"]
 
     first = _first_positional(argv)
+    if first in ("session", "run-bounded"):
+        argv = _insert_passthrough_separator(argv)
     if first in HARNESS_ONLY_VERBS or first == "describe":
         if first == "describe" and argv[1:2] == ["sources"]:
             from agentik_suite import cli as suite_cli

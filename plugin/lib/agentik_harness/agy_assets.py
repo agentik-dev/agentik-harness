@@ -33,6 +33,11 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
     rs_tokens = int(round(ceiling * float(ctx.get("respawn_pct", 0.90))))
     conf_pct = int(round(float(align.get("autonomous_reversible_confidence", 0.80)) * 100))
     cutoff = str(align.get("cutoff_severity", "S3"))
+    wave_tokens = int(round(ceiling * float(ctx.get("swarm_wave_cutoff_pct", 0.70))))
+    drain_tokens = int(ctx.get("swarm_drain_ceiling_tokens", 450000))
+    pre_tool_matcher = "write_file|edit_file|replace_file_content|multi_replace_file_content|ask_question|run_command|swarm"
+    if ctx.get("thin_orchestrator_guards"):
+        pre_tool_matcher += "|read_file"
 
     manifest = {
         "name": "agentik-agy",
@@ -63,11 +68,23 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
             ],
             "PreToolUse": [
                 {
-                    "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|ask_question|run_command",
+                    "matcher": pre_tool_matcher,
                     "hooks": [
                         {
                             "type": "command",
                             "command": "%s hook PreToolUse" % launcher_cmd,
+                            "timeout": 8,
+                        }
+                    ],
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "swarm",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": "%s hook PostToolUse" % launcher_cmd,
                             "timeout": 8,
                         }
                     ],
@@ -89,7 +106,8 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 - **Narrative and owner questions.** Write in concise technical prose: conclusion first, active voice, clickable `file://` links, and zero em-dashes. Pose owner questions in project vocabulary, never AI shorthand or bare internal row identifiers; wrap any code or packet identifier in backticks after stating its plain meaning.
 - **Decisions and scope cutoff.** Treat `DECISIONS.md` (rendered into `CLAUDE.md` and `AGENTS.md`) as the binding ledger and `%s` as the build cutoff: execute S1 to %s work on the active build order (`HANDOFF.md`), and file S4 discoveries in `NICE_TO_HAVE.md` rather than churning on them mid-run.
 - **Autonomous reversible choices.** During unattended runs, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the sitting charter; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked item.
-- **Context ceiling without compaction.** Target a `%s`-token ceiling: prepare charter handover at `%s` tokens (`CHECKPOINT`) and start a fresh continuation conversation via `agentik harness respawn --charter <charter.md>` at `%s` tokens (`RESPAWN`) instead of compacting.
+- **Context ceiling without compaction.** Target a `%s`-token ceiling: prepare handover at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the Stop hook runs one handover turn: update the sitting charter and run `agentik harness respawn --charter <charter.md>`, or with no charter write the out-of-tree handover under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. Wrap noisy checks in `agentik harness run-bounded -- <cmd>` (4 KB summary, full log on disk).
+- **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand over to a fresh coordinator before the next wave.
 - **Smooth usage-window pacing.** Follow `agentik harness band`: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between packets; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped implementation and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the charter, and arm `schedule` until `reset_time + %ds`.
 - **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
 """ % (
@@ -101,6 +119,8 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
         "{:,}".format(ceiling),
         "{:,}".format(cp_tokens),
         "{:,}".format(rs_tokens),
+        "{:,}".format(drain_tokens),
+        "{:,}".format(wave_tokens),
         int(round(float(pacing.get("steady_max_5h", 0.65)) * 100)),
         models.get("workhorse_fast", "flash_lite"),
         int(pacing.get("paced_cooldown_seconds", 90)),
@@ -149,10 +169,13 @@ description: Manage Agentik sitting charters, context metering under the 350K ce
 
 1. **Open with a charter.** Write or update `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) with `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`.
 2. **Check the band and meter.** Run `agentik harness band` at sitting open and before delegating heavy builds.
-3. **Avoid compaction.** When the meter reaches `CHECKPOINT` (280K tokens), finish the current packet cleanly and update `Done-ness`, `Handover`, and `Next act`. At `RESPAWN` (315K tokens), commit the charter by explicit path and invoke:
+3. **Avoid compaction.** When the meter reaches `CHECKPOINT` (280K tokens), finish the current packet cleanly and update `Done-ness`, `Handover`, and `Next act`. At `RESPAWN` (315K tokens) the Stop hook asks for one handover turn; commit the charter by explicit path and invoke:
    ```sh
-   agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md
+   agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
    ```
+   With no charter, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral`. Use `--mode unattended` for loops whose successor should run `Next act` at once. Cancel open `schedule` timers first.
+4. **Bound noisy output.** Run heavy checks as `agentik harness run-bounded -- make check`; read the spilled log by line range only when needed.
+5. **Switch panes after a handover.** Start interactive work with `agentik harness session [agy flags]`: once the successor exists, `/exit` reopens it in the same pane (`--auto-rotate` switches after 30 s idle). In a bare `agy`, paste the `cd <repo> && agy -r <successor>` line the banner shows.
 """
 
     unattended_skill = """---

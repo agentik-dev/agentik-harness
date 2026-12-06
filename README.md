@@ -161,7 +161,7 @@ On 1M Antigravity context windows, `agentik-harness` enforces a `350,000`-token 
 - `plugin.json` and `assets/logo.svg`: native Antigravity plugin manifest validated by `agy plugin validate --strict`.
 - `hooks.json` (placed at the plugin root, as Antigravity requires for native plugins): wires `SessionStart`, `PreInvocation`, `PreToolUse`, and `Stop` to `~/.local/bin/agentik-harness hook <Event>`. Because non-zero hook exits fail open in Antigravity, `PreToolUse` always exits `0` and emits `{"decision": "deny", "reason": "..."}`. It blocks direct edits to `.claude/edit-gates` files (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`), `ask_question` calls that violate `.agentik/vocabulary.yaml` or contain em-dashes, and `run_command` lines matching `command_guards`.
 - `rules/AGENTS.md`: the concise operating contract compiled from your active `preferences.yaml` numbers.
-- `skills/{decisions,respeak,session,unattended}/SKILL.md` and `skills/unattended/scripts/orchestrate.py`: progressive-disclosure runbooks plus a `run_workflow` script that checks `agentik-harness band --json --refresh` before each packet.
+- `skills/{cli-ux,decisions,respeak,session,unattended}/SKILL.md` and `skills/unattended/scripts/orchestrate.py`: progressive-disclosure runbooks plus a `run_workflow` script that checks `agentik-harness band --json --refresh` before each packet.
 
 For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md`, keeping the generated block synchronized and listed in `.claude/edit-gates`. Under `--host auggie`, it writes `.augment/rules/agentik.md`.
 
@@ -197,7 +197,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.2.1`, rendered `2026-12-06`, `35` unittest cases.
+Status: version `0.2.2`, rendered `2026-12-06`, `35` unittest cases.
 
 | Surface | State |
 | --- | --- |
@@ -230,7 +230,7 @@ plugin/.claude-plugin/         plugin manifest (version pin)
 plugin/bin/                    vendored plugin-launcher and agentik front door
 plugin/lib/agentik_harness/    stdlib Python 3.9 multi-host driver package
 plugin/lib/agentik_suite/      stdlib Python 3.9 suite control-plane package
-plugin/skills/harness/         Claude skill wrapper
+plugin/skills/                 Claude skill wrappers (harness, cli-ux)
 scripts/                       vendored commons linters and readme-render.sh
 setup                          front-door POSIX sh bootstrap across installed hosts
 tests/                         hermetic stdlib unittest suites (3.12 and 3.9 floor)

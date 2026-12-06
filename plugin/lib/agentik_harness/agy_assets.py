@@ -91,6 +91,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 - **Autonomous reversible choices.** During unattended runs, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the sitting charter; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked item.
 - **Context ceiling without compaction.** Target a `%s`-token ceiling: prepare charter handover at `%s` tokens (`CHECKPOINT`) and start a fresh continuation conversation via `agentik harness respawn --charter <charter.md>` at `%s` tokens (`RESPAWN`) instead of compacting.
 - **Smooth usage-window pacing.** Follow `agentik harness band`: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between packets; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped implementation and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the charter, and arm `schedule` until `reset_time + %ds`.
+- **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
 """ % (
         int(align.get("max_parallel_workers", 1)),
         int(align.get("max_parallel_disjoint_repos", 2)),
@@ -172,6 +173,31 @@ Use this skill when the owner sets you loose for an unattended multi-hour or mul
    - `reserve`: launch zero subagents; commit clean state by explicit path, update the sitting charter, call Antigravity's `schedule(DurationSeconds=<sleep_seconds>, Prompt="Quota window reset: run agentik harness band --refresh and resume Next act")`, and end your turn so zero tokens are spent until reset.
 """
 
+    cli_ux_skill = """---
+name: cli-ux
+description: Design, scaffold, and verify modern CLI surfaces in Go (cli-base), Python (agentik_term), and POSIX sh under the Cross-Project CLI Style Guide.
+---
+
+# Cross-Project CLI Style Guide (`cli-ux`)
+
+Use this skill whenever building or modifying any CLI verb, flag, prompt, table, live progress region, or refusal message (`docs/CLI-STYLE-GUIDE.md` in `agentik-commons`):
+
+1. **Shared runtimes and scaffolding.**
+   - Go (`1.27+`, stdlib only): use `github.com/agentik-dev/cli-base` (`term`, `render`, `live`, `prompt`, `cli`, `buildinfo`, `cliguard`, `clitest`). Scaffold new CLIs with `go run github.com/agentik-dev/cli-base/cmd/cli-new@latest init <name> --module <mod> --env-prefix <PFX>` and preview scenes with `clidemo --static --width=80`.
+   - Python (`3.9+`, stdlib only): use `from agentik_term import term` (`choose_mode`, `reading`, `empty_section`, `refusal_card`, `table`, `json`).
+   - POSIX `sh` (`< 120` lines): thin escape-free front doors only (`bin/agentik`).
+2. **Truth, streams, and exit codes (`0 / 1 / 2 / 3`).**
+   - `unknown` is never a pass: render `?` in distinct violet `TokenUnknown`, never spin or shimmer `unknown` rows, and exit `3` (`Fail` `1` outranks `Unknown` `3`; `2` is usage/tool refusal).
+   - `--json` emits clean UTF-8 JSON on `stdout` and never changes the exit code. Answer `--help` and `version` with zero network/socket I/O. Resolve knobs as `flag > $ENV > default`.
+3. **Palette, degraded matrix, and motion.**
+   - Route every glyph through `Glyphs.For(m)` / `glyphs_for(m)` (6 sealed marks `✓/+`, `✗/x`, `!/!`, `?/?`, `·/.`, `→/>`, lights `●/○`, cursor `❯/>`, 10-frame Braille spinner, `━/─` bars, and `─`, `│`, `├─`, `└─` chrome). Zero emoji and zero `U+2014` em-dashes.
+   - Degrade `ColorTrue` -> `Color256` -> `Color16` -> `ColorNone` (`Visible(Screen) == NO_COLOR` byte-for-byte). Stop redraws/spinners/shimmer on pipes, `--plain`, `TERM=dumb`, `CI`, and `--accessible` / `*_ACCESSIBLE` / `CLI_ACCESSIBLE`.
+   - Keep standard verbs scrollback-only (never `\\033[?1049h`), bracket live redraws in DEC Mode 2026 (`\\033[?2026h`..`\\033[?2026l`), restore `\\033[?25h` on signals, and draw bars strictly on bounded totals.
+4. **Copy-safety, confirmations, and gates.**
+   - Render `Screen` refusals with a red left `│` rail, zero right border, and standalone unprefixed `    <cmd>` lines so triple-click copies cleanly. Gate destructive writes behind `/dev/tty` target-name confirmation (`ConfirmWriteTTY`, no `-y` bypass).
+   - Verify `cliguard` + `clitest` (Go), `scripts/screenlines check`, and `scripts/hygiene` pass before committing.
+"""
+
     orchestrate_py = '''"""Antigravity `run_workflow` helper for paced serial Agentik packet execution.
 
 Invoke via `run_workflow(ScriptPath=..., Args={"packets": [...], "repo": "..."})`.
@@ -248,6 +274,7 @@ return json.dumps({"completed": completed, "halted": halted}, indent=2)
         "assets/logo.svg": LOGO_SVG,
         "hooks.json": json.dumps(hooks_doc, indent=2) + "\n",
         "rules/AGENTS.md": rules_md,
+        "skills/cli-ux/SKILL.md": cli_ux_skill,
         "skills/decisions/SKILL.md": decisions_skill,
         "skills/respeak/SKILL.md": respeak_skill,
         "skills/session/SKILL.md": session_skill,
@@ -265,6 +292,7 @@ def auggie_rules_markdown(prefs):
 
 - **Credit discipline.** Operate single-threaded with zero unsolicited subagent fan-out. Prefer targeted file reads (`read_file` line ranges and symbol search) over broad directory dumps.
 - **Narrative and vocabulary.** Lead with the conclusion and exact file paths. Never use em-dashes or bare internal row identifiers; follow `.agentik/vocabulary.yaml` when present.
+- **CLI style contract.** Build Go CLIs on `github.com/agentik-dev/cli-base` and Python CLIs on `agentik_term`: `unknown` never exits `0`, `--json` never alters exit codes, `Visible(Screen) == NO_COLOR`, and runnable `fix` commands stand unprefixed on their own lines.
 - **Decisions and scope.** Read `AGENTS.md` / `DECISIONS.md` before changing a decided area. Execute S1-S3 items on `HANDOFF.md` and log S4 ideas in `NICE_TO_HAVE.md`. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
 - **Context ceiling.** Keep sittings under `%s` tokens; write a concise handover in `history/sittings/` before starting a fresh session rather than compacting.
 """ % (budget, "{:,}".format(ctx))

@@ -545,12 +545,28 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "plugin.json")))
         self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "hooks.json")))
         self.assertTrue(os.path.isfile(os.path.join(self.plugin_dir, "rules", "AGENTS.md")))
+        cli_ux_path = os.path.join(self.plugin_dir, "skills", "cli-ux", "SKILL.md")
+        self.assertTrue(os.path.isfile(cli_ux_path))
+        with open(cli_ux_path, encoding="utf-8") as fh:
+            cli_ux_text = fh.read()
+        self.assertIn("github.com/agentik-dev/cli-base", cli_ux_text)
+        self.assertNotIn("\u2014", cli_ux_text)
+        with open(os.path.join(self.plugin_dir, "rules", "AGENTS.md"), encoding="utf-8") as fh:
+            agy_rules_text = fh.read()
+        self.assertIn("cli-ux", agy_rules_text)
+        self.assertNotIn("\u2014", agy_rules_text)
         self.assertTrue(
             os.path.isfile(
                 os.path.join(self.plugin_dir, "skills", "unattended", "scripts", "orchestrate.py")
             )
         )
-        self.assertTrue(os.path.isfile(os.path.join(self.repo, ".augment", "rules", "agentik.md")))
+        auggie_rule_path = os.path.join(self.repo, ".augment", "rules", "agentik.md")
+        self.assertTrue(os.path.isfile(auggie_rule_path))
+        with open(auggie_rule_path, encoding="utf-8") as fh:
+            auggie_rule_text = fh.read()
+        self.assertLess(len(auggie_rule_text.encode("utf-8")), 2048)
+        self.assertIn("cli-base", auggie_rule_text)
+        self.assertNotIn("\u2014", auggie_rule_text)
         agents_path = os.path.join(self.repo, "AGENTS.md")
         self.assertTrue(os.path.isfile(agents_path))
         with open(agents_path, encoding="utf-8") as fh:

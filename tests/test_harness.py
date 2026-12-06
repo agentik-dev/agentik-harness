@@ -13,6 +13,7 @@ from agentik_harness import VERSION
 from agentik_harness.band import classify_band, collect_band_snapshot, format_band_markdown
 from agentik_harness.cli import main as cli_main
 from agentik_harness.hooks import handle_hook_event
+from agentik_harness.statusline import render_statusline
 from agentik_harness.vocabulary import check_files, check_text, load_vocabulary_spec
 from agentik_harness.yaml_lite import load_merged_preferences, parse_yaml
 
@@ -443,6 +444,48 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(
             sp["request"]["prompt"], [{"text": "Survey the workspace read-only.\n"}]
         )
+
+    def test_statusline_renders_bar_persists_telemetry_and_exact_tokens(self):
+        tpath = os.path.join(self.tmp, "exact_transcript.jsonl")
+        self.write(
+            tpath,
+            '{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":50000,"cache_read_tokens":12000,"output_tokens":1000}\n',
+        )
+        os.environ["AGENTIK_AGY_USAGE_JSON"] = json.dumps(SAMPLE_USAGE)
+        snap = collect_band_snapshot(
+            cwd=self.repo, conversation_id="conv-exact", transcript_path=tpath
+        )
+        self.assertEqual(snap["context"]["estimated_tokens"], 63000)
+
+        payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-status-1",
+            "conversation_title": "Test Status",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {
+                "current_usage": {
+                    "input_tokens": 70000,
+                    "cache_read_input_tokens": 15000,
+                    "output_tokens": 2000,
+                }
+            },
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.88, "reset_time": "2026-12-06T09:00:00Z"},
+                "gemini-weekly": {"remaining_fraction": 0.96, "reset_time": "2026-12-13T01:00:00Z"},
+            },
+            "agent_state": "working",
+            "subagents": [{"name": "r1", "status": "running"}],
+            "task_count": 2,
+        }
+        line = render_statusline(payload, color=False, now=1796533200.0)
+        self.assertIn("Agentik", line)
+        self.assertIn("sample-repo", line)
+        self.assertIn("BUSY", line)
+        self.assertIn("87k/350k", line)
+        self.assertIn("steady (5h 12% · wk 4%", line)
+        self.assertIn("helpers 1/2", line)
+        self.assertIn("decisions 1 open", line)
+        self.assertNotIn("\u2014", line)
 
 
 if __name__ == "__main__":

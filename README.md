@@ -50,7 +50,7 @@ agentik harness doctor
 ```text
 $ agentik harness doctor
 ok python: 3.9.6 (/Library/Developer/CommandLineTools/usr/bin/python3)
-ok tool: agentik-harness 0.1.3 (~/.local/bin/agentik-harness)
+ok tool: agentik-harness 0.1.4 (~/.local/bin/agentik-harness)
 ok preferences: layers [default, user, tree], ceiling 350000 tokens
 ok agy-plugin: ~/.gemini/config/plugins/agentik-agy (plugin.json + root hooks.json)
 ok vocabulary: /opt/work/project/.agentik/vocabulary.yaml (11 compiled rules)
@@ -73,6 +73,7 @@ Validate the generated Antigravity plugin strictly at any time with `agy plugin 
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn --charter FILE [--state FILE] [--model M] [--dry-run]` | starts a fresh Antigravity conversation seeded with the sitting charter via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `status [--json]` | joins Antigravity metered sessions and live `ConversationService/ListConversations` state with `agentik-observer` | nothing |
+| `statusline [--no-color]` | renders the persistent bottom-of-screen TUI banner for Antigravity `/statusline` from `stdin` JSON | `sessions/<cid>/meter.json` |
 | `hook <SessionStart\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity hook handler reading camelCase JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` |
 | `doctor [--json]` | checks the Python 3.9 floor, `PATH` launcher, preference layers, `agentik-agy` files, active vocabulary, and `decisions` CLI | nothing |
 | `describe --json \| describe config --json [KEY]` | emits `agentik.describe/1` or `agentik.config/1` for `agentik-suite` | nothing |
@@ -98,6 +99,8 @@ agentik harness ask --format agy                     # emit Antigravity ask_ques
 agentik harness render --check                       # verify CLAUDE.md and AGENTS.md are both fresh
 agentik harness spawn --title "Orientation" -f brief.md
 agentik harness respawn --charter history/sittings/2026-12-05-1.md
+# inside any agy CLI session, turn on the live bottom banner:
+#   /statusline ~/.local/bin/agentik-harness statusline
 ```
 
 ## Declarative layers and vocabulary
@@ -197,7 +200,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.1.3`, rendered `2026-12-05`, `16` unittest cases.
+Status: version `0.1.4`, rendered `2026-12-05`, `17` unittest cases.
 
 | Surface | State |
 | --- | --- |
@@ -227,7 +230,7 @@ design/readme/                 source.md, contract.txt, and rendered.sha256
 history/sittings/              one charter per working session
 plugin/.claude-plugin/         plugin manifest (version pin)
 plugin/bin/                    vendored plugin-launcher and agentik front door
-plugin/lib/agentik_harness/    stdlib Python 3.9 package (12 modules)
+plugin/lib/agentik_harness/    stdlib Python 3.9 package (13 modules)
 plugin/skills/harness/         Claude skill wrapper
 scripts/                       vendored commons linters and readme-render.sh
 tests/test_harness.py          hermetic stdlib unittest suite

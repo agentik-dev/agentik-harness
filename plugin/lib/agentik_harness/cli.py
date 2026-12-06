@@ -12,6 +12,7 @@ from .decisions_bridge import cmd_ask, cmd_render
 from .doctor import cmd_doctor
 from .hooks import cmd_hook
 from .plug import cmd_describe
+from .statusline import cmd_statusline
 from .sync import cmd_sync
 from .vocabulary import cmd_vocabulary
 
@@ -26,6 +27,7 @@ VERB_SUMMARIES = {
     "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a clean continuation conversation from a sitting charter",
     "status": "join Antigravity sessions with Claude observer status",
+    "statusline": "render the dynamic Agentik TUI banner for Antigravity /statusline",
     "hook": "handle Antigravity SessionStart, PreInvocation, PreToolUse, and Stop hooks",
     "doctor": "check Python floor, launcher, preferences, and Antigravity plugin",
     "describe": "print the suite plug metadata or active configuration settings",
@@ -48,6 +50,7 @@ VERBS = {
     "spawn": cmd_spawn,
     "respawn": cmd_respawn,
     "status": cmd_status,
+    "statusline": cmd_statusline,
     "hook": cmd_hook,
     "doctor": cmd_doctor,
     "describe": cmd_describe,
@@ -116,6 +119,9 @@ def build_parser():
 
     p_status = subs.add_parser("status", help=VERB_SUMMARIES["status"])
     p_status.add_argument("--json", action="store_true")
+
+    p_sline = subs.add_parser("statusline", help=VERB_SUMMARIES["statusline"])
+    p_sline.add_argument("--no-color", action="store_true")
 
     p_hook = subs.add_parser("hook", help=VERB_SUMMARIES["hook"])
     p_hook.add_argument(

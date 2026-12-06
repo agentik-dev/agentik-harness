@@ -18,7 +18,7 @@ import sys
 from .band import collect_band_snapshot, format_band_markdown, state_dir
 from .decisions_bridge import is_gated_path
 from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
-from .yaml_lite import load_merged_preferences
+from .yaml_lite import find_git_top, load_merged_preferences
 
 __all__ = ["cmd_hook", "handle_hook_event"]
 
@@ -44,8 +44,21 @@ def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
         pass
 
 
+def _resolve_hook_workspace(payload):
+    cands = [payload.get("cwd")] + list(payload.get("workspacePaths") or [])
+    for c in cands:
+        if c and isinstance(c, str):
+            top = find_git_top(c)
+            if top:
+                return top
+    for c in cands:
+        if c and isinstance(c, str):
+            return c
+    return os.getcwd()
+
+
 def _handle_session_or_pre_invocation(event, payload, env=None):
-    cwd = payload.get("cwd") or (payload.get("workspacePaths") or [os.getcwd()])[0]
+    cwd = _resolve_hook_workspace(payload)
     cid = payload.get("conversationId") or "local"
     tpath = payload.get("transcriptPath")
     snap = collect_band_snapshot(

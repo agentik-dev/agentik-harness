@@ -283,9 +283,34 @@ def classify_band(raw_usage, prefs=None, now=None):
 
 
 def _estimate_transcript_tokens(transcript_path):
-    """Estimate active context tokens from `transcript.jsonl` / `transcript_full.jsonl` size."""
+    """Read exact `PLANNER_RESPONSE` token counts from `transcript.jsonl`, or estimate from size."""
     if not transcript_path or not os.path.isfile(transcript_path):
         return 0
+    try:
+        size = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as fh:
+            if size > 131072:
+                fh.seek(size - 131072)
+            tail = fh.read().decode("utf-8", errors="replace")
+        for line in reversed(tail.splitlines()):
+            s = line.strip()
+            if not s or '"PLANNER_RESPONSE"' not in s:
+                continue
+            try:
+                rec = json.loads(s)
+            except ValueError:
+                continue
+            if rec.get("type") == "PLANNER_RESPONSE" and "input_tokens" in rec:
+                exact = (
+                    int(rec.get("input_tokens") or 0)
+                    + int(rec.get("cache_read_tokens") or 0)
+                    + int(rec.get("output_tokens") or 0)
+                )
+                if exact > 0:
+                    return exact
+    except OSError:
+        pass
+
     full_cand = os.path.join(os.path.dirname(transcript_path), "transcript_full.jsonl")
     target = full_cand if os.path.isfile(full_cand) else transcript_path
     try:

@@ -7,7 +7,7 @@ import sys
 
 from . import VERSION
 from .band import cmd_band
-from .conversations_client import cmd_respawn, cmd_status
+from .conversations_client import cmd_respawn, cmd_spawn, cmd_status
 from .decisions_bridge import cmd_ask, cmd_render
 from .doctor import cmd_doctor
 from .hooks import cmd_hook
@@ -23,6 +23,7 @@ VERB_SUMMARIES = {
     "vocabulary": "check files against .agentik/vocabulary.yaml in zero tokens",
     "render": "lint DECISIONS.md and synchronize CLAUDE.md and AGENTS.md",
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
+    "spawn": "start a new Antigravity conversation via ConversationService",
     "respawn": "start a clean continuation conversation from a sitting charter",
     "status": "join Antigravity sessions with Claude observer status",
     "hook": "handle Antigravity SessionStart, PreInvocation, PreToolUse, and Stop hooks",
@@ -44,6 +45,7 @@ VERBS = {
     "vocabulary": cmd_vocabulary,
     "render": cmd_render,
     "ask": cmd_ask,
+    "spawn": cmd_spawn,
     "respawn": cmd_respawn,
     "status": cmd_status,
     "hook": cmd_hook,
@@ -90,11 +92,25 @@ def build_parser():
     p_ask.add_argument("--repo", default=None)
     p_ask.add_argument("--format", choices=("agy", "claude"), default="agy")
 
+    p_spawn = subs.add_parser("spawn", help=VERB_SUMMARIES["spawn"])
+    p_spawn.add_argument("prompt_words", nargs="*", metavar="PROMPT")
+    p_spawn.add_argument("-p", "--prompt", default=None)
+    p_spawn.add_argument("-f", "--prompt-file", default=None)
+    p_spawn.add_argument("-t", "--title", default=None)
+    p_spawn.add_argument("-m", "--model", default="pro")
+    p_spawn.add_argument("--project-id", default=None)
+    p_spawn.add_argument("--environment-id", default=None)
+    p_spawn.add_argument("--tag", action="append", dest="tags", default=None)
+    p_spawn.add_argument("--dry-run", action="store_true")
+    p_spawn.add_argument("--json", action="store_true")
+
     p_respawn = subs.add_parser("respawn", help=VERB_SUMMARIES["respawn"])
     p_respawn.add_argument("--charter", required=True)
     p_respawn.add_argument("--state", default=None)
     p_respawn.add_argument("--title", default=None)
     p_respawn.add_argument("--model", default="pro")
+    p_respawn.add_argument("--project-id", default=None)
+    p_respawn.add_argument("--environment-id", default=None)
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 

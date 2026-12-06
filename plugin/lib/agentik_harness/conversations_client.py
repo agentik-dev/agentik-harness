@@ -1,9 +1,10 @@
-"""Antigravity `ConversationService` client, clean charter respawn, and unified status."""
+"""Antigravity `ConversationService` client, session spawn, charter respawn, and unified status."""
 
 import json
 import os
 import shutil
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 
@@ -12,8 +13,11 @@ from .band import state_dir
 __all__ = [
     "call_conversation_service",
     "cmd_respawn",
+    "cmd_spawn",
     "cmd_status",
     "create_respawn_conversation",
+    "create_spawned_conversation",
+    "infer_project_and_env",
     "list_conversations",
 ]
 
@@ -70,22 +74,63 @@ def build_respawn_prompt(charter_path, state_path=None):
     return "\n".join(parts)
 
 
-def create_respawn_conversation(charter_path, state_path=None, title=None, model="pro",
-                                project_id=None, dry_run=False, env=None):
+def infer_project_and_env(env=None, project_id=None, environment_id=None, dry_run=False):
+    """Resolve `(projectId, environmentId)` from args, env vars, or `GetConversation`."""
     env = os.environ if env is None else env
-    prompt_text = build_respawn_prompt(charter_path, state_path=state_path)
+    pid = project_id or env.get("ANTIGRAVITY_PROJECT_ID") or None
+    eid = environment_id or env.get("ANTIGRAVITY_ENVIRONMENT_ID") or None
+    if not pid and not dry_run:
+        cid = env.get("ANTIGRAVITY_CONVERSATION_ID")
+        if cid:
+            cur, err = call_conversation_service(
+                "GetConversation", {"conversationId": cid}, env=env
+            )
+            if not err and isinstance(cur, dict):
+                meta = cur.get("metadata") or {}
+                pid = meta.get("projectId") or None
+                if not eid:
+                    eid = meta.get("environmentId") or None
+    return pid, eid
+
+
+def create_spawned_conversation(prompt_text=None, title=None, model="pro",
+                                project_id=None, environment_id=None, tags=None,
+                                dry_run=False, env=None):
+    env = os.environ if env is None else env
     body = {
-        "title": title or ("Sitting respawn: %s" % os.path.basename(charter_path)),
         "model": model or "pro",
-        "tags": ["agentik", "respawn"],
-        "prompt": [{"text": prompt_text}],
+        "tags": list(tags) if tags else ["agentik"],
     }
-    pid = project_id or env.get("ANTIGRAVITY_PROJECT_ID")
+    if title:
+        body["title"] = title
+    if prompt_text:
+        body["prompt"] = [{"text": prompt_text}]
+    pid, eid = infer_project_and_env(
+        env=env, project_id=project_id, environment_id=environment_id, dry_run=dry_run
+    )
     if pid:
         body["projectId"] = pid
+        if eid:
+            body["environmentId"] = eid
     if dry_run:
         return {"dry_run": True, "request": body}, None
     return call_conversation_service("CreateConversation", body, env=env)
+
+
+def create_respawn_conversation(charter_path, state_path=None, title=None, model="pro",
+                                project_id=None, environment_id=None, dry_run=False, env=None):
+    env = os.environ if env is None else env
+    prompt_text = build_respawn_prompt(charter_path, state_path=state_path)
+    return create_spawned_conversation(
+        prompt_text=prompt_text,
+        title=title or ("Sitting respawn: %s" % os.path.basename(charter_path)),
+        model=model or "pro",
+        project_id=project_id,
+        environment_id=environment_id,
+        tags=["agentik", "respawn"],
+        dry_run=dry_run,
+        env=env,
+    )
 
 
 def _local_agy_sessions(env=None):
@@ -128,6 +173,54 @@ def _claude_observer_status(env=None):
     return None
 
 
+def cmd_spawn(args, out, err):
+    sources = [
+        bool(args.prompt is not None),
+        bool(args.prompt_file is not None),
+        bool(args.prompt_words),
+    ]
+    if sum(sources) > 1:
+        err.write("spawn: pass at most one of PROMPT, --prompt, or --prompt-file\n")
+        return 2
+    prompt_text = None
+    if args.prompt is not None:
+        prompt_text = args.prompt
+    elif args.prompt_file is not None:
+        if args.prompt_file == "-":
+            prompt_text = sys.stdin.read()
+        else:
+            if not os.path.isfile(args.prompt_file):
+                err.write("spawn: prompt file %s does not exist\n" % args.prompt_file)
+                return 2
+            with open(args.prompt_file, encoding="utf-8") as fh:
+                prompt_text = fh.read()
+    elif args.prompt_words:
+        prompt_text = " ".join(args.prompt_words)
+
+    res, failure = create_spawned_conversation(
+        prompt_text=prompt_text,
+        title=args.title,
+        model=args.model,
+        project_id=args.project_id,
+        environment_id=args.environment_id,
+        tags=args.tags,
+        dry_run=args.dry_run,
+    )
+    if failure:
+        err.write("spawn: %s\n" % failure)
+        return 2
+    if args.json or args.dry_run:
+        out.write(json.dumps(res, indent=2) + "\n")
+    else:
+        conv = (res or {}).get("conversation") or {}
+        cid = conv.get("id", "unknown")
+        ctitle = (conv.get("annotations") or {}).get("title") or args.title or ""
+        out.write("spawn: started conversation %s (%s)\n" % (cid, ctitle))
+        out.write("attach: agy -r %s\n" % cid)
+        out.write("link: conversation://%s\n" % cid)
+    return 0
+
+
 def cmd_respawn(args, out, err):
     if not os.path.isfile(args.charter):
         err.write("respawn: charter %s does not exist\n" % args.charter)
@@ -137,6 +230,8 @@ def cmd_respawn(args, out, err):
         state_path=args.state,
         title=args.title,
         model=args.model,
+        project_id=getattr(args, "project_id", None),
+        environment_id=getattr(args, "environment_id", None),
         dry_run=args.dry_run,
     )
     if failure:

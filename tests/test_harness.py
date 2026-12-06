@@ -419,6 +419,31 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertTrue(resp["dry_run"])
         self.assertEqual(resp["request"]["model"], "pro")
 
+    def test_spawn_dry_run_and_project_inheritance(self):
+        pfile = os.path.join(self.tmp, "brief.txt")
+        self.write(pfile, "Survey the workspace read-only.\n")
+        os.environ["ANTIGRAVITY_PROJECT_ID"] = "default-cli-project"
+        rc_s, out_s, err_s = self.run_cli(
+            "spawn",
+            "--prompt-file",
+            pfile,
+            "--title",
+            "Read-only orientation",
+            "--tag",
+            "agentik",
+            "--tag",
+            "survey",
+            "--dry-run",
+        )
+        self.assertEqual(rc_s, 0, err_s)
+        sp = json.loads(out_s)
+        self.assertTrue(sp["dry_run"])
+        self.assertEqual(sp["request"]["projectId"], "default-cli-project")
+        self.assertEqual(sp["request"]["tags"], ["agentik", "survey"])
+        self.assertEqual(
+            sp["request"]["prompt"], [{"text": "Survey the workspace read-only.\n"}]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

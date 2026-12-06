@@ -50,7 +50,7 @@ agentik harness doctor
 ```text
 $ agentik harness doctor
 ok python: 3.9.6 (/Library/Developer/CommandLineTools/usr/bin/python3)
-ok tool: agentik-harness 0.1.2 (~/.local/bin/agentik-harness)
+ok tool: agentik-harness 0.1.3 (~/.local/bin/agentik-harness)
 ok preferences: layers [default, user, tree], ceiling 350000 tokens
 ok agy-plugin: ~/.gemini/config/plugins/agentik-agy (plugin.json + root hooks.json)
 ok vocabulary: /opt/work/project/.agentik/vocabulary.yaml (11 compiled rules)
@@ -70,6 +70,7 @@ Validate the generated Antigravity plugin strictly at any time with `agy plugin 
 | `vocabulary check [FILE...] [--repo DIR] [--vocabulary V] [--json]` | scans prose outside code fences and backticks against `.agentik/vocabulary.yaml` in zero tokens | nothing |
 | `render [--repo DIR] [--check] [--agents-md]` | runs `agentik decisions render` when installed and keeps `AGENTS.md` and `.claude/edit-gates` synchronized with `CLAUDE.md` | `CLAUDE.md`, `AGENTS.md`, `.claude/edit-gates` (nothing under `--check`) |
 | `ask [N...] [--repo DIR] [--format agy\|claude]` | formats open questions from `OPEN-QUESTIONS.md` into 4-question Antigravity `ask_question` batches or Claude `AskUserQuestion` JSON | nothing in standalone `agy` mode |
+| `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn --charter FILE [--state FILE] [--model M] [--dry-run]` | starts a fresh Antigravity conversation seeded with the sitting charter via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `status [--json]` | joins Antigravity metered sessions and live `ConversationService/ListConversations` state with `agentik-observer` | nothing |
 | `hook <SessionStart\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity hook handler reading camelCase JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` |
@@ -95,6 +96,7 @@ agentik harness band --refresh                       # refresh 5h/weekly quota a
 agentik harness vocabulary check OPEN-QUESTIONS.md   # catch retired words and bare row ids in 0 tokens
 agentik harness ask --format agy                     # emit Antigravity ask_question JSON batches
 agentik harness render --check                       # verify CLAUDE.md and AGENTS.md are both fresh
+agentik harness spawn --title "Orientation" -f brief.md
 agentik harness respawn --charter history/sittings/2026-12-05-1.md
 ```
 
@@ -195,7 +197,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.1.2`, rendered `2026-12-05`, `15` unittest cases.
+Status: version `0.1.3`, rendered `2026-12-05`, `16` unittest cases.
 
 | Surface | State |
 | --- | --- |

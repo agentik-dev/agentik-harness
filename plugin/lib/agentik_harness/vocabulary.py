@@ -28,7 +28,11 @@ DEFAULT_ROW_CODE_PATTERN = (
 
 def discover_vocabulary(start_dir):
     """Find `.agentik/vocabulary.yaml` at or above `start_dir` (including tree folder)."""
-    if not start_dir or os.environ.get("AGENTIK_NO_AUTO_VOCAB") == "1":
+    if (
+        not start_dir
+        or os.environ.get("AGENTIK_NO_AUTO_VOCAB") == "1"
+        or os.environ.get("RESPEAK_NO_AUTO_VOCAB") == "1"
+    ):
         return None
     cur = os.path.abspath(start_dir)
     if os.path.isfile(cur):

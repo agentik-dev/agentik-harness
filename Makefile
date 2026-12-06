@@ -14,7 +14,7 @@ check:
 
 check-unlocked: test lint doclint hygiene plugin-version-check descriptions decisions
 	@shasum -a 256 -c --status design/readme/rendered.sha256 || { echo "readme: stale sidecar design/readme/rendered.sha256"; exit 2; }
-	@if grep -rn $$(printf '\342\200\224') DECISIONS.md CLAUDE.md AGENTS.md HANDOFF.md NICE_TO_HAVE.md OPEN-QUESTIONS.md README.md design/ plugin/lib/agentik_harness/ tests/ >/dev/null 2>&1; then \
+	@if grep -rn $$(printf '\342\200\224') DECISIONS.md CLAUDE.md AGENTS.md HANDOFF.md NICE_TO_HAVE.md OPEN-QUESTIONS.md README.md setup design/ plugin/lib/agentik_harness/ plugin/lib/agentik_suite/ tests/ >/dev/null 2>&1; then \
 	  echo "em-dash: found forbidden em-dash in tracked prose/code"; exit 2; \
 	fi
 
@@ -23,6 +23,7 @@ test:
 	PYTHONPATH=plugin/lib $(FLOOR) -m unittest discover -s tests -t .
 
 lint:
+	sh -n setup
 	$(PY) -m compileall -q scripts plugin/lib tests
 	$(PY) scripts/readme-top
 

@@ -3,6 +3,7 @@
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -10,6 +11,7 @@ import time
 from .yaml_lite import find_git_top, load_merged_preferences
 
 __all__ = [
+    "bucket_for_model",
     "classify_band",
     "cmd_band",
     "collect_band_snapshot",
@@ -22,6 +24,24 @@ __all__ = [
 ]
 
 SEVEN_DAYS_SECONDS = 7 * 86400
+_O_SERIES_RE = re.compile(r"\bo[134](?:-|\b)", re.I)
+
+
+def bucket_for_model(model):
+    """Map an Antigravity model id or display name to `'claude'` (`3p-*`) or `'gemini'`."""
+    if isinstance(model, dict):
+        raw = "%s %s" % (model.get("id") or "", model.get("display_name") or "")
+    else:
+        raw = str(model or "")
+    low = raw.strip().lower()
+    if not low:
+        return "gemini"
+    for token in ("claude", "opus", "sonnet", "haiku", "gpt", "3p"):
+        if token in low:
+            return "claude"
+    if _O_SERIES_RE.search(low):
+        return "claude"
+    return "gemini"
 
 
 def state_dir(env=None):
@@ -143,44 +163,16 @@ def _extract_groups(raw):
     return by_id
 
 
-def classify_band(raw_usage, prefs=None, now=None):
-    """Compute band (`steady`, `paced`, `conserve`, `reserve`), model routing, and sleep timer."""
-    now = time.time() if now is None else float(now)
-    prefs = prefs or {}
-    pacing = prefs.get("pacing") or {}
-    models = (prefs.get("models") or {}).get("agy") or {}
-    alignment = prefs.get("alignment") or {}
-
-    groups = _extract_groups(raw_usage)
-    g5 = groups.get("gemini-5h")
-    gw = groups.get("gemini-weekly")
-
-    if not g5 and not gw:
-        return {
-            "band": "steady",
-            "source_available": False,
-            "used_5h": None,
-            "used_7d": None,
-            "pace_delta_7d": None,
-            "reset_5h": None,
-            "reset_7d": None,
-            "reset_5h_in": None,
-            "sleep_seconds": 0,
-            "max_workers": int(alignment.get("max_parallel_workers", 1)),
-            "cooldown_seconds": 0,
-            "design_model": models.get("frontier", "pro"),
-            "build_model": models.get("workhorse", "flash"),
-            "routine_only": False,
-            "action": "continue",
-        }
-
-    rem_5h = float(g5.get("remaining_fraction", 1.0)) if g5 else 1.0
-    rem_7d = float(gw.get("remaining_fraction", 1.0)) if gw else 1.0
+def _eval_quota_pair(b5, bw, pacing, models, alignment, now):
+    rem_5h = float(b5.get("remaining_fraction", 1.0)) if b5 else 1.0
+    rem_7d = float(bw.get("remaining_fraction", 1.0)) if bw else 1.0
+    rem_5h = round(max(0.0, min(1.0, rem_5h)), 4)
+    rem_7d = round(max(0.0, min(1.0, rem_7d)), 4)
     used_5h = round(max(0.0, min(1.0, 1.0 - rem_5h)), 4)
     used_7d = round(max(0.0, min(1.0, 1.0 - rem_7d)), 4)
 
-    reset_5h = g5.get("reset_time") if g5 else None
-    reset_7d = gw.get("reset_time") if gw else None
+    reset_5h = b5.get("reset_time") if b5 else None
+    reset_7d = bw.get("reset_time") if bw else None
     ep_5h = parse_iso_epoch(reset_5h)
     ep_7d = parse_iso_epoch(reset_7d)
 
@@ -198,20 +190,24 @@ def classify_band(raw_usage, prefs=None, now=None):
     steady_5h = float(pacing.get("steady_max_5h", 0.65))
     steady_delta = float(pacing.get("steady_max_pace_delta", 0.08))
     buf = int(pacing.get("reset_buffer_seconds", 60))
+    _ = con_5h
+
+    base = {
+        "used_5h": used_5h,
+        "used_7d": used_7d,
+        "remaining_5h": rem_5h,
+        "remaining_7d": rem_7d,
+        "pace_delta_7d": pace_delta,
+        "reset_5h": reset_5h,
+        "reset_7d": reset_7d,
+        "reset_5h_in": _fmt_duration((ep_5h - now) if ep_5h else None),
+    }
 
     if used_5h >= res_5h or used_7d >= res_7d:
-        band = "reserve"
         target_ep = ep_5h if (used_5h >= res_5h and ep_5h) else (ep_7d or ep_5h)
         sleep_s = max(buf, int((target_ep - now) + buf)) if target_ep else 900
-        return {
-            "band": band,
-            "source_available": True,
-            "used_5h": used_5h,
-            "used_7d": used_7d,
-            "pace_delta_7d": pace_delta,
-            "reset_5h": reset_5h,
-            "reset_7d": reset_7d,
-            "reset_5h_in": _fmt_duration((ep_5h - now) if ep_5h else None),
+        base.update({
+            "band": "reserve",
             "sleep_seconds": sleep_s,
             "max_workers": 0,
             "cooldown_seconds": sleep_s,
@@ -219,19 +215,12 @@ def classify_band(raw_usage, prefs=None, now=None):
             "build_model": models.get("workhorse_fast", "flash_lite"),
             "routine_only": True,
             "action": "finish atomic commit, update sitting charter, and schedule wakeup in %ds" % sleep_s,
-        }
+        })
+        return base
 
     if used_5h >= pac_5h or used_7d >= con_7d or pace_delta >= float(pacing.get("paced_max_pace_delta", 0.15)):
-        band = "conserve"
-        return {
-            "band": band,
-            "source_available": True,
-            "used_5h": used_5h,
-            "used_7d": used_7d,
-            "pace_delta_7d": pace_delta,
-            "reset_5h": reset_5h,
-            "reset_7d": reset_7d,
-            "reset_5h_in": _fmt_duration((ep_5h - now) if ep_5h else None),
+        base.update({
+            "band": "conserve",
             "sleep_seconds": 0,
             "max_workers": 1,
             "cooldown_seconds": int(pacing.get("paced_cooldown_seconds", 90)) * 2,
@@ -239,20 +228,13 @@ def classify_band(raw_usage, prefs=None, now=None):
             "build_model": models.get("workhorse_fast", "flash_lite"),
             "routine_only": bool(pacing.get("routine_pivot_in_conserve", True)),
             "action": "step down model tier and pivot to well-scoped implementation and NICE_TO_HAVE.md items",
-        }
+        })
+        return base
 
     if used_5h >= steady_5h or pace_delta >= steady_delta:
-        band = "paced"
         cd = int(pacing.get("paced_cooldown_seconds", 90))
-        return {
-            "band": band,
-            "source_available": True,
-            "used_5h": used_5h,
-            "used_7d": used_7d,
-            "pace_delta_7d": pace_delta,
-            "reset_5h": reset_5h,
-            "reset_7d": reset_7d,
-            "reset_5h_in": _fmt_duration((ep_5h - now) if ep_5h else None),
+        base.update({
+            "band": "paced",
             "sleep_seconds": 0,
             "max_workers": 1,
             "cooldown_seconds": cd,
@@ -260,18 +242,11 @@ def classify_band(raw_usage, prefs=None, now=None):
             "build_model": models.get("workhorse_fast", "flash_lite"),
             "routine_only": False,
             "action": "1 serial worker, fast workhorse builds, %ds cooldown between packets" % cd,
-        }
+        })
+        return base
 
-    _ = con_5h
-    return {
+    base.update({
         "band": "steady",
-        "source_available": True,
-        "used_5h": used_5h,
-        "used_7d": used_7d,
-        "pace_delta_7d": pace_delta,
-        "reset_5h": reset_5h,
-        "reset_7d": reset_7d,
-        "reset_5h_in": _fmt_duration((ep_5h - now) if ep_5h else None),
         "sleep_seconds": 0,
         "max_workers": int(alignment.get("max_parallel_workers", 1)),
         "cooldown_seconds": 0,
@@ -279,6 +254,85 @@ def classify_band(raw_usage, prefs=None, now=None):
         "build_model": models.get("workhorse", "flash"),
         "routine_only": False,
         "action": "continue",
+    })
+    return base
+
+
+def classify_band(raw_usage, prefs=None, now=None, model=None):
+    """Compute band (`steady`, `paced`, `conserve`, `reserve`), model routing, and sleep timer."""
+    now = time.time() if now is None else float(now)
+    prefs = prefs or {}
+    pacing = prefs.get("pacing") or {}
+    models = (prefs.get("models") or {}).get("agy") or {}
+    alignment = prefs.get("alignment") or {}
+    wanted = bucket_for_model(model)
+
+    groups = _extract_groups(raw_usage)
+    buckets = {}
+    if groups.get("gemini-5h") or groups.get("gemini-weekly"):
+        buckets["gemini"] = _eval_quota_pair(
+            groups.get("gemini-5h"), groups.get("gemini-weekly"), pacing, models, alignment, now
+        )
+    if groups.get("3p-5h") or groups.get("3p-weekly"):
+        buckets["claude"] = _eval_quota_pair(
+            groups.get("3p-5h"), groups.get("3p-weekly"), pacing, models, alignment, now
+        )
+
+    if not buckets:
+        return {
+            "band": "steady",
+            "bucket": wanted,
+            "buckets": {},
+            "source_available": False,
+            "used_5h": None,
+            "used_7d": None,
+            "pace_delta_7d": None,
+            "reset_5h": None,
+            "reset_7d": None,
+            "reset_5h_in": None,
+            "sleep_seconds": 0,
+            "max_workers": int(alignment.get("max_parallel_workers", 1)),
+            "cooldown_seconds": 0,
+            "design_model": models.get("frontier", "pro"),
+            "build_model": models.get("workhorse", "flash"),
+            "routine_only": False,
+            "action": "continue",
+        }
+
+    active_key = wanted if wanted in buckets else ("gemini" if "gemini" in buckets else "claude")
+    chosen = buckets[active_key]
+    summary_buckets = {
+        k: {
+            "band": v["band"],
+            "used_5h": v["used_5h"],
+            "used_7d": v["used_7d"],
+            "remaining_5h": v["remaining_5h"],
+            "remaining_7d": v["remaining_7d"],
+            "pace_delta_7d": v["pace_delta_7d"],
+            "reset_5h": v["reset_5h"],
+            "reset_7d": v["reset_7d"],
+            "reset_5h_in": v["reset_5h_in"],
+        }
+        for k, v in buckets.items()
+    }
+    return {
+        "band": chosen["band"],
+        "bucket": active_key,
+        "buckets": summary_buckets,
+        "source_available": True,
+        "used_5h": chosen["used_5h"],
+        "used_7d": chosen["used_7d"],
+        "pace_delta_7d": chosen["pace_delta_7d"],
+        "reset_5h": chosen["reset_5h"],
+        "reset_7d": chosen["reset_7d"],
+        "reset_5h_in": chosen["reset_5h_in"],
+        "sleep_seconds": chosen["sleep_seconds"],
+        "max_workers": chosen["max_workers"],
+        "cooldown_seconds": chosen["cooldown_seconds"],
+        "design_model": chosen["design_model"],
+        "build_model": chosen["build_model"],
+        "routine_only": chosen["routine_only"],
+        "action": chosen["action"],
     }
 
 
@@ -322,7 +376,7 @@ def _estimate_transcript_tokens(transcript_path):
 
 
 def update_meter(conversation_id, transcript_path=None, workspace=None, model_name=None,
-                 prefs=None, env=None, band_name=None):
+                 prefs=None, env=None, band_name=None, band_info=None):
     prefs = prefs or {}
     ctx_cfg = prefs.get("context") or {}
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
@@ -349,7 +403,8 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         except (OSError, ValueError):
             prev = {}
 
-    doc = {
+    doc = dict(prev)
+    doc.update({
         "conversation_id": cid,
         "workspace": workspace or prev.get("workspace") or os.getcwd(),
         "model": model_name or prev.get("model") or "auto",
@@ -359,9 +414,15 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         "mark": mark,
         "last_notified_mark": prev.get("last_notified_mark", "OK"),
         "last_notified_band": prev.get("last_notified_band", "steady"),
-        "band": band_name or prev.get("band", "steady"),
+        "band": band_name or (band_info or {}).get("band") or prev.get("band", "steady"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-    }
+    })
+    if band_info:
+        doc["quota_bucket"] = band_info.get("bucket") or prev.get("quota_bucket", "gemini")
+        if band_info.get("source_available"):
+            doc["used_5h"] = band_info.get("used_5h")
+            doc["used_7d"] = band_info.get("used_7d")
+            doc["reset_5h"] = band_info.get("reset_5h")
     try:
         os.makedirs(sess_dir, exist_ok=True)
         tmp = meter_path + ".tmp.%d" % os.getpid()
@@ -431,22 +492,25 @@ def _count_open_gates(env=None):
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,
-                          env=None):
+                          env=None, model=None):
     cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
     env = os.environ if env is None else env
     prefs, _layers = load_merged_preferences(cwd=cwd, env=env)
     ttl = int((prefs.get("pacing") or {}).get("cache_ttl_seconds", 180))
     raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
-    band_info = classify_band(raw_usage, prefs=prefs)
     meter = read_meter(conversation_id=conversation_id, env=env)
+    active_model = model or (meter or {}).get("model") or env.get("ANTIGRAVITY_MODEL")
+    band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
     if transcript_path or (conversation_id and meter is None):
         meter, _ = update_meter(
             conversation_id=conversation_id,
             transcript_path=transcript_path,
             workspace=cwd,
+            model_name=model,
             prefs=prefs,
             env=env,
             band_name=band_info["band"],
+            band_info=band_info,
         )
     if meter is None:
         ceiling = int((prefs.get("context") or {}).get("ceiling_tokens", 350000))
@@ -470,12 +534,27 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
 def format_band_markdown(snap):
     b = snap["band"]
     c = snap["context"]
+    buckets = b.get("buckets") or {}
     if b.get("source_available") and b.get("used_5h") is not None:
-        quota_part = "5h %d%% · wk %d%%, reset %s" % (
-            int(round(b["used_5h"] * 100)),
-            int(round((b["used_7d"] or 0.0) * 100)),
-            b.get("reset_5h_in") or "n/a",
-        )
+        if "gemini" in buckets and "claude" in buckets:
+            act = b.get("bucket") if b.get("bucket") in ("claude", "gemini") else "gemini"
+            other = "gemini" if act == "claude" else "claude"
+            ba, bo = buckets[act], buckets[other]
+            quota_part = "%s 5h %d%% wk %d%% · %s 5h %d%% wk %d%%, reset %s" % (
+                act,
+                int(round((ba.get("used_5h") or 0.0) * 100)),
+                int(round((ba.get("used_7d") or 0.0) * 100)),
+                other,
+                int(round((bo.get("used_5h") or 0.0) * 100)),
+                int(round((bo.get("used_7d") or 0.0) * 100)),
+                b.get("reset_5h_in") or "n/a",
+            )
+        else:
+            quota_part = "5h %d%% · wk %d%%, reset %s" % (
+                int(round(b["used_5h"] * 100)),
+                int(round((b["used_7d"] or 0.0) * 100)),
+                b.get("reset_5h_in") or "n/a",
+            )
     else:
         quota_part = "usage unprobed"
     ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
@@ -500,7 +579,9 @@ def format_band_markdown(snap):
 
 def cmd_band(args, out, err):
     _ = err
-    snap = collect_band_snapshot(cwd=args.repo, refresh=args.refresh)
+    snap = collect_band_snapshot(
+        cwd=args.repo, refresh=args.refresh, model=getattr(args, "model", None)
+    )
     if args.json:
         out.write(json.dumps(snap, indent=2) + "\n")
     else:

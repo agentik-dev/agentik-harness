@@ -15,6 +15,7 @@ __all__ = [
     "cmd_respawn",
     "cmd_spawn",
     "cmd_status",
+    "collect_agy_status",
     "create_respawn_conversation",
     "create_spawned_conversation",
     "infer_project_and_env",
@@ -52,11 +53,12 @@ def call_conversation_service(method, payload, env=None, timeout=10):
         return None, str(exc)
 
 
-def list_conversations(page_size=20, env=None):
+def list_conversations(page_size=20, env=None, timeout=10):
     return call_conversation_service(
         "ListConversations",
         {"pageSize": int(page_size), "includeArchived": False},
         env=env,
+        timeout=timeout,
     )
 
 
@@ -151,6 +153,30 @@ def _local_agy_sessions(env=None):
     except OSError:
         return []
     return rows
+
+
+def collect_agy_status(env=None, procs=None, uid=None):
+    """Return Antigravity metered sessions, live agy process PIDs, and ConversationService list."""
+    env = os.environ if env is None else env
+    agy_meters = _local_agy_sessions(env)
+    live_convs, conv_err = list_conversations(page_size=20, env=env, timeout=0.5)
+    live_pids = []
+    if procs is not None:
+        uid = os.getuid() if uid is None else uid
+        for pid, p_uid, words in procs:
+            if p_uid != uid or not words:
+                continue
+            for w in words[:4]:
+                base = os.path.basename(w)
+                if base == "agy":
+                    live_pids.append(pid)
+                    break
+    return {
+        "metered_sessions": agy_meters,
+        "live_pids": live_pids,
+        "live_conversations": (live_convs or {}).get("conversations", []) if live_convs else [],
+        "live_note": conv_err,
+    }
 
 
 def _claude_observer_status(env=None):

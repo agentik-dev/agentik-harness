@@ -13,7 +13,7 @@ __all__ = ["cmd_describe", "config_object", "describe_object"]
 TOOL = "harness"
 REPO = "agentik-dev/agentik-harness"
 PLUGIN = "harness@agentik"
-SUMMARY = "Compiles Agentik preferences and project vocabulary across Antigravity, Claude Code, and Auggie."
+SUMMARY = "Multi-host bootstrap and control plane for Antigravity, Claude Code, and Auggie."
 
 NEEDS = [
     {
@@ -61,10 +61,10 @@ SUMMARIES = {
 
 
 def _verbs_list():
-    from .cli import VERB_SUMMARIES, VERBS
+    from .cli import ALL_VERB_SUMMARIES, TOP_VERBS
     return [
-        {"name": name, "summary": VERB_SUMMARIES[name], "top": False}
-        for name in VERBS
+        {"name": name, "summary": summary, "top": name in TOP_VERBS}
+        for name, summary in ALL_VERB_SUMMARIES.items()
     ]
 
 
@@ -93,10 +93,10 @@ def _make_setting(key, value, default, stype, layer="default", path=None):
         "summary": SUMMARIES[key],
         "source": {"layer": layer, "path": path, "line": None},
         "change": {
-            "kind": "file",
-            "command": "agentik harness sync",
+            "kind": "edit" if path else "command",
+            "command": None if path else "agentik harness sync",
             "path": path,
-            "block": None,
+            "block": "%s: %s" % (key.split(".")[-1], json.dumps(value)) if path else None,
             "note": "Edit preferences.yaml or .agentik/config.yaml, then run `agentik harness sync`.",
         },
         "live": True,
@@ -104,7 +104,18 @@ def _make_setting(key, value, default, stype, layer="default", path=None):
     }
 
 
-def config_object(key=None, cwd=None, env=None):
+SUITE_DEFAULT_SUMMARIES = {
+    "checkouts": "The repos the suite reads across, one path an item.",
+    "kind": "What this repo is to the suite; hq marks the top of a tree.",
+    "watcher.match": "The program and the words after it that find the watcher's process.",
+    "watcher.start": "The line that starts the watcher.",
+    "watcher.beat": "The file the watcher writes while it runs.",
+    "watcher.writer": "The name a beat must carry to count as the watcher's own.",
+    "sources": "Where a tool comes from: a plugin id, or the folder of its plugin.",
+}
+
+
+def config_object(key=None, cwd=None, env=None, summaries=None):
     cwd = os.getcwd() if cwd is None else cwd
     env = os.environ if env is None else env
     prefs, layers = load_merged_preferences(cwd=cwd, env=env)
@@ -115,7 +126,7 @@ def config_object(key=None, cwd=None, env=None):
             active_layer = ly["name"]
             active_path = ly["path"]
 
-    vpath = discover_vocabulary(cwd)
+    vpath = discover_vocabulary(cwd, env=env)
     pdir = default_agy_plugin_dir(env)
     rows = [
         _make_setting(
@@ -161,20 +172,33 @@ def config_object(key=None, cwd=None, env=None):
         _make_setting("agy.plugin_dir", pdir, pdir, "path", "default", None),
         _make_setting("vocabulary.path", vpath, None, "path", "repo" if vpath else "default", vpath),
     ]
+    from agentik_suite import settings as suite_settings
+    suite_body = suite_settings.resolve(env, cwd, summaries or SUITE_DEFAULT_SUMMARIES)
+    seen_paths = {ly.get("path") for ly in layers if ly.get("path")}
+    merged_layers = list(layers)
+    for sly in suite_body["layers"]:
+        if sly.get("path") and sly.get("path") not in seen_paths:
+            merged_layers.append(sly)
+            seen_paths.add(sly.get("path"))
+    rows.extend(suite_body["settings"])
     if key is not None:
         rows = [r for r in rows if r["key"] == key]
     return {
         "schema": "agentik.config/1",
         "ok": True,
         "tool": TOOL,
-        "layers": layers,
+        "layers": merged_layers,
         "settings": rows,
-        "warnings": [],
+        "warnings": list(suite_body["warnings"]),
     }
 
 
 def cmd_describe(args, out, err):
+    env = getattr(args, "_env", None)
     words = list(args.words or [])
+    if args.json and words and words[0] == "sources":
+        from agentik_suite import cli as suite_cli
+        return suite_cli.main(["describe"] + words + ["--json"], env=env, out=out, err=err)
     if not args.json or (words and words[0] != "config") or len(words) > 2:
         err.write("describe takes `describe --json` or `describe config --json [KEY]`\n")
         return 2
@@ -182,5 +206,18 @@ def cmd_describe(args, out, err):
         out.write(json.dumps(describe_object(), indent=2) + "\n")
         return 0
     key = words[1] if len(words) == 2 else None
-    out.write(json.dumps(config_object(key=key), indent=2) + "\n")
+    try:
+        obj = config_object(key=key, env=env)
+    except Exception as exc:  # noqa: BLE001
+        path = getattr(exc, "path", None)
+        line = getattr(exc, "line", None)
+        loc = "%s:%s: " % (path, line) if path and line else ("%s: " % path if path else "")
+        out.write(json.dumps({
+            "schema": "agentik.config/1",
+            "ok": False,
+            "tool": TOOL,
+            "error": {"code": "bad_file", "message": "%s%s" % (loc, exc), "remedy": None},
+        }) + "\n")
+        return 2
+    out.write(json.dumps(obj, indent=2) + "\n")
     return 0

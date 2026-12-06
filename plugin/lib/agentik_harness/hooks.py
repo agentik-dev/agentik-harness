@@ -57,6 +57,18 @@ def _resolve_hook_workspace(payload):
     return os.getcwd()
 
 
+def _extract_payload_model(payload):
+    m = payload.get("model")
+    if isinstance(m, dict):
+        return m.get("id") or m.get("display_name") or None
+    if isinstance(m, str) and m.strip():
+        return m.strip()
+    for k in ("modelId", "modelName", "model_id"):
+        if isinstance(payload.get(k), str) and payload[k].strip():
+            return payload[k].strip()
+    return None
+
+
 def _handle_session_or_pre_invocation(event, payload, env=None):
     cwd = _resolve_hook_workspace(payload)
     cid = payload.get("conversationId") or "local"
@@ -67,6 +79,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         conversation_id=cid,
         transcript_path=tpath,
         env=env,
+        model=_extract_payload_model(payload),
     )
     banner = format_band_markdown(snap)
     band_info = snap["band"]
@@ -223,8 +236,14 @@ def _handle_stop(payload, env=None):
     cid = payload.get("conversationId")
     tpath = payload.get("transcriptPath")
     if cid and tpath:
-        collect_band_snapshot(cwd=cwd, refresh=False, conversation_id=cid,
-                              transcript_path=tpath, env=env)
+        collect_band_snapshot(
+            cwd=cwd,
+            refresh=False,
+            conversation_id=cid,
+            transcript_path=tpath,
+            env=env,
+            model=_extract_payload_model(payload),
+        )
     return {"decision": "stop"}
 
 

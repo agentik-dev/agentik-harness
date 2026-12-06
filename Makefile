@@ -7,7 +7,7 @@ FLOOR ?= /usr/bin/python3
 PREFIX ?= $(HOME)/.local
 DOCLINT_SHA = 26eaf2c84aadb822f8d63a0257b063afcc0ba6d9bbcf1d2d856abe4c6388341f
 
-.PHONY: check check-unlocked test lint doclint hygiene plugin-version-check descriptions decisions doctor install
+.PHONY: check check-unlocked test lint doclint hygiene plugin-version-check descriptions decisions doctor install readme
 
 check:
 	@$(PY) scripts/bounded --lock .check.lock --wall 600 --load 4 -- $(MAKE) check-unlocked
@@ -52,3 +52,6 @@ install:
 	  echo "install: refused, the tree is dirty or has no HEAD; commit first" >&2; exit 2; \
 	fi
 	plugin/bin/agentik-harness install-cli --prefix "$(PREFIX)"
+
+readme:
+	bash scripts/readme-render.sh

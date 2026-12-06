@@ -1,26 +1,30 @@
-"""Dynamic TUI status bar renderer for Antigravity CLI (`/statusline` and `settings.json`).
+"""Unified single-line TUI status bar renderer for Antigravity, Claude Code, and Auggie.
 
-Reads Antigravity's statusLine JSON state from `stdin` in <5 ms (zero subprocess calls),
-updates `~/.local/state/agentik-harness/sessions/<cid>/meter.json` with exact live token,
-quota, workspace, and subagent telemetry for `agentik-observer`, and prints a compact
-ANSI status bar showing repo, state, model, 350K context ceiling bar, quota pacing band,
-active helpers, and open owner decisions.
+Reads host status/hook JSON from `stdin` in <5 ms (zero subprocess calls), updates
+live telemetry where applicable, and renders one compact ANSI line across all hosts:
+`Agentik · <repo> · <STATE> · <Model> · ctx ██░░░░░░ <tok>k/<ceil>k (<pct>% <MARK>) · band <band> (<quota>)`
 """
 
 import json
 import os
+import re
 import sys
 import time
 
 from .band import (
+    SEVEN_DAYS_SECONDS,
+    _count_open_gates,
     _count_open_questions,
+    _estimate_transcript_tokens,
+    _fmt_duration,
     classify_band,
+    parse_iso_epoch,
     read_agy_usage,
     state_dir,
 )
 from .yaml_lite import find_git_top, load_merged_preferences
 
-__all__ = ["cmd_statusline", "render_statusline"]
+__all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
 
 RESET = "\033[0m"
 BOLD = "\033[1m"
@@ -30,14 +34,84 @@ YELLOW = "\033[33m"
 RED = "\033[31m"
 CYAN = "\033[36m"
 
+_DATE_SUFFIX_RE = re.compile(r"-20\d{6}\Z")
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-def _pick_workspace(payload):
+
+def _xdg_state_base(env=None):
+    env = os.environ if env is None else env
+    xdg = env.get("XDG_STATE_HOME")
+    if xdg:
+        return os.path.abspath(os.path.expanduser(xdg))
+    home = env.get("HOME") or os.path.expanduser("~")
+    return os.path.join(os.path.abspath(home), ".local", "state")
+
+
+def _find_claude_state_root(sid="", env=None):
+    base = _xdg_state_base(env)
+    legacy_folder = "-".join(("claude", "code", "session"))
+    roots = [
+        os.path.join(base, "agentik-session"),
+        os.path.join(base, legacy_folder),
+    ]
+    if sid:
+        for r in roots:
+            if os.path.isdir(os.path.join(r, "sessions", sid)):
+                return r
+    for r in roots:
+        if os.path.isdir(r):
+            return r
+    return None
+
+
+def detect_statusline_host(payload, explicit_host="auto", env=None):
+    """Identify target host (`agy`, `claude`, or `auggie`) from explicit flag, payload, or env."""
+    if explicit_host in ("agy", "claude", "auggie"):
+        return explicit_host
+    env = os.environ if env is None else env
+    if isinstance(payload, dict):
+        if "rate_limits" in payload or "cost" in payload or payload.get("hook_event_name") == "Status":
+            return "claude"
+        tpath = str(payload.get("transcript_path") or payload.get("transcriptPath") or "")
+        if "/.claude/" in tpath:
+            return "claude"
+        client_hint = str(payload.get("client") or payload.get("host") or "").lower()
+        if (
+            "augment_version" in payload
+            or "credits" in payload
+            or "/.augment/" in tpath
+            or "auggie" in client_hint
+            or "augment" in client_hint
+        ):
+            return "auggie"
+        if (
+            payload.get("session_id")
+            and "conversation_id" not in payload
+            and "quota" not in payload
+        ):
+            sid = str(payload["session_id"])
+            root = _find_claude_state_root(sid, env=env)
+            if root and os.path.isdir(os.path.join(root, "sessions", sid)):
+                return "claude"
+    if env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID"):
+        return "auggie"
+    if env.get("CLAUDE_CODE_SESSION_ID") and not env.get("ANTIGRAVITY_CONVERSATION_ID"):
+        return "claude"
+    return "agy"
+
+
+def _pick_workspace(payload, env=None):
     ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
     candidates = [
         ws.get("project_dir"),
         ws.get("current_dir"),
+        payload.get("workspace_root"),
+        payload.get("workspaceRoot"),
         payload.get("cwd"),
     ]
+    wpaths = payload.get("workspacePaths")
+    if isinstance(wpaths, list):
+        candidates.extend(wpaths)
     for c in candidates:
         if c and isinstance(c, str):
             top = find_git_top(c)
@@ -46,7 +120,40 @@ def _pick_workspace(payload):
     for c in candidates:
         if c and isinstance(c, str):
             return os.path.abspath(c)
+    if env and env.get("PWD"):
+        top = find_git_top(env["PWD"])
+        if top:
+            return top
     return os.getcwd()
+
+
+def _format_model_name(display_name, model_id, fallback="auto"):
+    disp = (display_name or "").strip()
+    mid = (model_id or "").strip()
+    if disp and (" " in disp or not mid):
+        return disp
+    raw = mid or disp
+    if not raw:
+        return fallback
+    clean = raw.split("[", 1)[0]
+    clean = _DATE_SUFFIX_RE.sub("", clean)
+    low = clean.lower()
+    alias_map = {
+        "opus": "Claude Opus",
+        "sonnet": "Claude Sonnet",
+        "haiku": "Claude Haiku",
+        "auggie": "Auggie",
+    }
+    if low in alias_map:
+        return alias_map[low]
+    if low.startswith("claude-"):
+        tokens = clean.split("-")[1:]
+        if tokens:
+            family = tokens[0].capitalize()
+            nums = [t for t in tokens[1:] if t.isdigit()]
+            ver = ".".join(nums) if nums else "-".join(tokens[1:])
+            return ("Claude %s %s" % (family, ver)).strip()
+    return disp or raw
 
 
 def _quota_map_to_usage_doc(quota_map):
@@ -84,24 +191,34 @@ def _cache_usage_doc(usage_doc, env=None):
 
 def _extract_exact_tokens(payload):
     cw = payload.get("context_window")
-    if not isinstance(cw, dict):
-        return None
-    cur = cw.get("current_usage")
-    if isinstance(cur, dict):
-        total = (
-            int(cur.get("input_tokens") or 0)
-            + int(cur.get("cache_read_input_tokens") or 0)
-            + int(cur.get("cache_creation_input_tokens") or 0)
-            + int(cur.get("output_tokens") or 0)
+    if isinstance(cw, dict):
+        cur = cw.get("current_usage")
+        if isinstance(cur, dict):
+            total = (
+                int(cur.get("input_tokens") or 0)
+                + int(cur.get("cache_read_input_tokens") or 0)
+                + int(cur.get("cache_creation_input_tokens") or 0)
+                + int(cur.get("output_tokens") or 0)
+            )
+            if total > 0:
+                return total
+        used_pct = cw.get("used_percentage")
+        win_size = cw.get("context_window_size")
+        if used_pct is not None and win_size:
+            est = int(round((float(used_pct) / 100.0) * float(win_size)))
+            if est > 0:
+                return est
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        total_u = (
+            int(usage.get("input_tokens") or 0)
+            + int(usage.get("cache_read_tokens") or usage.get("cache_read_input_tokens") or 0)
+            + int(usage.get("output_tokens") or 0)
         )
-        if total > 0:
-            return total
-    used_pct = cw.get("used_percentage")
-    win_size = cw.get("context_window_size")
-    if used_pct is not None and win_size:
-        est = int(round((float(used_pct) / 100.0) * float(win_size)))
-        if est > 0:
-            return est
+        if total_u > 0:
+            return total_u
+        if usage.get("total_tokens"):
+            return int(usage["total_tokens"])
     return None
 
 
@@ -160,54 +277,106 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
         pass
 
 
-def _observer_line(env=None, now=None):
-    env = os.environ if env is None else env
+def _observer_alert(env=None, now=None):
+    """Return a short inline alert string only when `headline.json` is fresh and `waits` is true."""
+    base = _xdg_state_base(env)
     now = time.time() if now is None else float(now)
-    xdg = env.get("XDG_STATE_HOME")
-    if xdg:
-        base = os.path.abspath(os.path.expanduser(xdg))
-    else:
-        home = env.get("HOME") or os.path.expanduser("~")
-        base = os.path.join(os.path.abspath(home), ".local", "state")
     hpath = os.path.join(base, "agentik-observer", "headline.json")
     if not os.path.isfile(hpath):
         return None
     try:
         age = now - os.path.getmtime(hpath)
-        if age > 86400:
+        if age < -60 or age > 86400:
             return None
         with open(hpath, encoding="utf-8") as fh:
             doc = json.load(fh)
-        headline = str(doc.get("headline") or doc.get("line") or "").strip()
-        if not headline:
+        if not isinstance(doc, dict) or doc.get("waits") is not True:
             return None
         fresh_s = int(doc.get("fresh_s") or 300)
         if age > fresh_s:
-            mins = int(age // 60)
-            return "Observer (%dm ago): stale; is watch running?" % mins
-        return headline if headline.startswith("Observer") else ("Observer: %s" % headline)
+            return None
+        headline = str(doc.get("headline") or doc.get("line") or "").strip()
+        if headline.startswith("Observer:"):
+            headline = headline[len("Observer:"):].strip()
+        return headline[:48] if headline else None
     except (OSError, ValueError):
         return None
 
 
-def render_statusline(payload, color=True, env=None, now=None):
-    env = os.environ if env is None else env
-    now = time.time() if now is None else float(now)
-    if env.get("NO_COLOR"):
-        color = False
+def _parse_reset_epoch(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val > 0 else None
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return float(int(s))
+        return parse_iso_epoch(s)
+    return None
 
-    workspace = _pick_workspace(payload)
-    repo_label = os.path.basename(workspace.rstrip(os.sep)) or workspace
-    prefs, _ = load_merged_preferences(cwd=workspace, env=env)
-    ctx_cfg = prefs.get("context") or {}
+
+def _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now):
+    pacing = (prefs or {}).get("pacing") or {}
+    res_5h = float(pacing.get("reserve_5h", 0.92))
+    res_7d = float(pacing.get("reserve_7d", 0.95))
+    con_7d = float(pacing.get("conserve_max_7d", 0.85))
+    pac_5h = float(pacing.get("paced_max_5h", 0.82))
+    steady_5h = float(pacing.get("steady_max_5h", 0.65))
+    steady_delta = float(pacing.get("steady_max_pace_delta", 0.08))
+    paced_delta = float(pacing.get("paced_max_pace_delta", 0.15))
+
+    u5 = float(used_5h) if used_5h is not None else 0.0
+    u7 = float(used_7d) if used_7d is not None else 0.0
+    pace_delta = 0.0
+    if used_7d is not None and ep_7d is not None:
+        rem_sec = max(0.0, min(float(SEVEN_DAYS_SECONDS), ep_7d - now))
+        elapsed_frac = 1.0 - (rem_sec / float(SEVEN_DAYS_SECONDS))
+        pace_delta = u7 - elapsed_frac
+
+    if (used_5h is not None and u5 >= res_5h) or (used_7d is not None and u7 >= res_7d):
+        return "reserve"
+    if (
+        (used_5h is not None and u5 >= pac_5h)
+        or (used_7d is not None and u7 >= con_7d)
+        or pace_delta >= paced_delta
+    ):
+        return "conserve"
+    if (used_5h is not None and u5 >= steady_5h) or pace_delta >= steady_delta:
+        return "paced"
+    return "steady"
+
+
+def _read_json_quiet(path):
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _select_claude_account_band(aband, sid):
+    if not isinstance(aband, dict):
+        return {}
+    sessions = aband.get("sessions")
+    accounts = aband.get("accounts")
+    if isinstance(sessions, dict) and isinstance(accounts, dict) and sid and sid in sessions:
+        acct = accounts.get(sessions[sid])
+        if isinstance(acct, dict):
+            return acct
+    return aband
+
+
+def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now):
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
-    cp_pct = float(ctx_cfg.get("checkpoint_pct", 0.80))
-    rs_pct = float(ctx_cfg.get("respawn_pct", 0.90))
-
     tokens = _extract_exact_tokens(payload)
     if tokens is None:
-        from .band import _estimate_transcript_tokens
-        tokens = _estimate_transcript_tokens(payload.get("transcript_path"))
+        tokens = _estimate_transcript_tokens(
+            payload.get("transcript_path") or payload.get("transcriptPath")
+        )
     ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
         mark = "RESPAWN"
@@ -226,7 +395,7 @@ def render_statusline(payload, color=True, env=None, now=None):
     model_id = str(model_obj.get("id") or "")
     model_display = str(model_obj.get("display_name") or "")
     raw_model_str = str(payload.get("model")) if isinstance(payload.get("model"), str) else ""
-    model_label = model_display or model_id or raw_model_str or "auto"
+    model_label = _format_model_name(model_display, model_id or raw_model_str, fallback="auto")
     band_info = classify_band(
         raw_usage, prefs=prefs, now=now, model=(model_id or model_label)
     )
@@ -243,16 +412,7 @@ def render_statusline(payload, color=True, env=None, now=None):
     else:
         state_lbl, state_col = "READY", GREEN
 
-    mark_col = RED if mark == "RESPAWN" else (YELLOW if mark == "CHECKPOINT" else GREEN)
     bname = band_info["band"]
-    band_col = RED if bname == "reserve" else (YELLOW if bname in ("conserve", "paced") else GREEN)
-
-    ctx_k = int(round(tokens / 1000.0))
-    ceil_k = int(round(ceiling / 1000.0))
-    pct_i = int(round(ratio * 100))
-    bar_str = _bar(ratio, width=8)
-
-    width = int(payload.get("terminal_width") or 0)
     buckets = band_info.get("buckets") or {}
     if band_info.get("source_available"):
         u5 = int(round((band_info.get("used_5h") or 0.0) * 100))
@@ -279,7 +439,336 @@ def render_statusline(payload, color=True, env=None, now=None):
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
     running_subs = sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
     tasks = int(payload.get("task_count") or 0)
+    helpers_txt = ("helpers %d/%d" % (running_subs, tasks)) if (running_subs or tasks) else None
+
+    return {
+        "state_lbl": state_lbl,
+        "state_col": state_col,
+        "model_label": model_label,
+        "tokens": tokens,
+        "ceiling": ceiling,
+        "ratio": ratio,
+        "mark": mark,
+        "bname": bname,
+        "quota_txt": quota_txt,
+        "helpers_txt": helpers_txt,
+    }
+
+
+def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
+    sid = str(
+        payload.get("session_id")
+        or (env.get("CLAUDE_CODE_SESSION_ID") if env else "")
+        or ""
+    )
+    sroot = _find_claude_state_root(sid, env=env)
+    sdir = os.path.join(sroot, "sessions", sid) if (sroot and sid) else None
+    smeter = _read_json_quiet(os.path.join(sdir, "meter.json")) if sdir else None
+    aband = _read_json_quiet(os.path.join(sroot, "admission", "band.json")) if sroot else None
+    is_limited = bool(sdir and os.path.isfile(os.path.join(sdir, "limited.json")))
+    is_respawn = bool(sdir and os.path.isfile(os.path.join(sdir, "respawn.json")))
+
+    cw = payload.get("context_window") if isinstance(payload.get("context_window"), dict) else {}
+    win_size = int(cw.get("context_window_size") or (smeter or {}).get("window") or 0)
+    smeter_ceil = 0
+    if isinstance((smeter or {}).get("ceilings"), dict):
+        smeter_ceil = int(smeter["ceilings"].get("context") or 0)
+
+    if smeter_ceil > 0:
+        ceiling = smeter_ceil
+    elif ctx_cfg.get("claude_ceiling_tokens"):
+        ceiling = int(ctx_cfg["claude_ceiling_tokens"])
+    elif win_size >= 900000:
+        ceiling = 400000
+    elif 0 < win_size <= 250000:
+        ceiling = 180000
+    else:
+        ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
+
+    tokens = _extract_exact_tokens(payload)
+    if tokens is None and smeter and smeter.get("context") is not None:
+        tokens = int(smeter.get("context") or 0)
+    if tokens is None:
+        tokens = _estimate_transcript_tokens(
+            payload.get("transcript_path") or payload.get("transcriptPath")
+        )
+
+    ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
+    zone = str((smeter or {}).get("zone") or "").lower()
+    if is_respawn or zone == "respawn" or ratio >= rs_pct:
+        mark = "RESPAWN"
+    elif zone == "checkpoint" or ratio >= cp_pct:
+        mark = "CHECKPOINT"
+    else:
+        mark = "OK"
+
+    raw_state = str(payload.get("agent_state") or "")
+    if is_limited:
+        state_lbl, state_col = "LIMITED", RED
+    elif payload.get("tool_confirmation_pending"):
+        state_lbl, state_col = "APPROVE?", YELLOW
+    elif raw_state in ("working", "tool_use", "reviewing", "initializing"):
+        state_lbl, state_col = "BUSY", CYAN
+    elif raw_state == "error":
+        state_lbl, state_col = "ERROR", RED
+    else:
+        state_lbl, state_col = "READY", GREEN
+
+    model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+    model_id = str(model_obj.get("id") or "")
+    model_display = str(model_obj.get("display_name") or "")
+    raw_model_str = (
+        str(payload.get("model"))
+        if isinstance(payload.get("model"), str)
+        else str((smeter or {}).get("model") or "")
+    )
+    model_label = _format_model_name(
+        model_display, model_id or raw_model_str, fallback="Claude"
+    )
+
+    used_5h = None
+    used_7d = None
+    ep_5h = None
+    ep_7d = None
+    rl = payload.get("rate_limits")
+    if isinstance(rl, dict):
+        rl5 = rl.get("five_hour")
+        if isinstance(rl5, dict) and rl5.get("used_percentage") is not None:
+            used_5h = max(0.0, min(1.0, float(rl5["used_percentage"]) / 100.0))
+            ep_5h = _parse_reset_epoch(rl5.get("resets_at"))
+        rl7 = rl.get("seven_day")
+        if isinstance(rl7, dict) and rl7.get("used_percentage") is not None:
+            used_7d = max(0.0, min(1.0, float(rl7["used_percentage"]) / 100.0))
+            ep_7d = _parse_reset_epoch(rl7.get("resets_at"))
+
+    sband = _select_claude_account_band(aband, sid)
+    if used_5h is None and isinstance(sband.get("P"), (int, float)):
+        used_5h = max(0.0, min(1.0, float(sband["P"]) / 100.0))
+    if used_7d is None and isinstance(sband.get("P7"), (int, float)):
+        used_7d = max(0.0, min(1.0, float(sband["P7"]) / 100.0))
+    if ep_5h is None and sband.get("window") != "none":
+        ep_5h = _parse_reset_epoch(sband.get("resetsAt"))
+    if ep_7d is None:
+        ep_7d = _parse_reset_epoch(sband.get("until") or sband.get("resetsAt"))
+
+    bname = _classify_fractions(used_5h, used_7d, ep_5h, ep_7d, prefs, now)
+    if used_5h is not None and used_7d is not None:
+        rst_ep = ep_5h if ep_5h is not None else ep_7d
+        rst = _fmt_duration((rst_ep - now) if rst_ep is not None else None) if rst_ep else ""
+        rst_part = (", %s" % rst) if rst else ""
+        quota_txt = "%s (5h %d%% · wk %d%%%s)" % (
+            bname, int(round(used_5h * 100)), int(round(used_7d * 100)), rst_part
+        )
+    elif used_7d is not None:
+        rst = _fmt_duration((ep_7d - now) if ep_7d is not None else None) if ep_7d else ""
+        rst_part = (", %s" % rst) if rst else ""
+        quota_txt = "%s (wk %d%%%s)" % (bname, int(round(used_7d * 100)), rst_part)
+    elif used_5h is not None:
+        rst = _fmt_duration((ep_5h - now) if ep_5h is not None else None) if ep_5h else ""
+        rst_part = (", %s" % rst) if rst else ""
+        quota_txt = "%s (5h %d%%%s)" % (bname, int(round(used_5h * 100)), rst_part)
+    else:
+        quota_txt = bname
+
+    helpers_n = 0
+    subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
+    if subagents:
+        helpers_n = sum(1 for s in subagents if isinstance(s, dict) and s.get("status") == "running")
+    elif isinstance(aband, dict):
+        subs_map = aband.get("subs")
+        if isinstance(subs_map, dict) and sid in subs_map and isinstance(subs_map[sid], int):
+            helpers_n = max(0, subs_map[sid])
+        elif isinstance(sband.get("running"), (int, float)):
+            helpers_n = max(0, int(sband["running"]))
+    elif smeter and isinstance(smeter.get("builders"), list):
+        helpers_n = len(smeter["builders"])
+    helpers_txt = ("helpers %d" % helpers_n) if helpers_n > 0 else None
+
+    return {
+        "state_lbl": state_lbl,
+        "state_col": state_col,
+        "model_label": model_label,
+        "tokens": tokens,
+        "ceiling": ceiling,
+        "ratio": ratio,
+        "mark": mark,
+        "bname": bname,
+        "quota_txt": quota_txt,
+        "helpers_txt": helpers_txt,
+    }
+
+
+def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
+    sid = str(
+        payload.get("session_id")
+        or payload.get("conversation_id")
+        or payload.get("conversationId")
+        or (env.get("AUGMENT_SESSION_ID") if env else "")
+        or (env.get("AUGGIE_SESSION_ID") if env else "")
+        or os.path.basename(workspace.rstrip(os.sep))
+        or "default"
+    )
+    safe_sid = _SAFE_ID_RE.sub("_", sid)[:96] or "default"
+    cache_dir = os.path.join(state_dir(env), "statusline")
+    cache_path = os.path.join(cache_dir, "auggie-%s.json" % safe_sid)
+    prev = _read_json_quiet(cache_path) or {}
+
+    ceiling = int(ctx_cfg.get("auggie_ceiling_tokens", 140000))
+    tokens = _extract_exact_tokens(payload)
+    if tokens is None:
+        tpath = payload.get("transcript_path") or payload.get("transcriptPath")
+        if tpath:
+            tokens = _estimate_transcript_tokens(tpath)
+    if tokens is None:
+        tokens = int(prev.get("estimated_tokens") or 0)
+
+    ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
+    if ratio >= rs_pct:
+        mark = "RESPAWN"
+    elif ratio >= cp_pct:
+        mark = "CHECKPOINT"
+    else:
+        mark = "OK"
+
+    ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
+    raw_state = str(payload.get("agent_state") or "")
+    if payload.get("tool_confirmation_pending"):
+        state_lbl, state_col = "APPROVE?", YELLOW
+    elif raw_state in ("working", "tool_use", "reviewing", "initializing") or ev in (
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+    ):
+        state_lbl, state_col = "BUSY", CYAN
+    elif raw_state == "error" or payload.get("error"):
+        state_lbl, state_col = "ERROR", RED
+    else:
+        state_lbl, state_col = "READY", GREEN
+
+    auggie_cfg = ((prefs.get("models") or {}).get("auggie")) or {}
+    default_model = str(auggie_cfg.get("default") or auggie_cfg.get("workhorse") or "Auggie")
+    model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+    model_id = str(model_obj.get("id") or "")
+    model_display = str(model_obj.get("display_name") or "")
+    raw_model_str = (
+        str(payload.get("model"))
+        if isinstance(payload.get("model"), str)
+        else str(payload.get("modelName") or prev.get("model") or "")
+    )
+    model_label = _format_model_name(
+        model_display, model_id or raw_model_str, fallback=default_model
+    )
+
+    budget_usd = float(auggie_cfg.get("monthly_budget_usd", 200))
+    credits = payload.get("credits") if isinstance(payload.get("credits"), dict) else {}
+    used_usd = credits.get("used_usd")
+    if used_usd is None and env and env.get("AGENTIK_AUGGIE_USED_USD"):
+        try:
+            used_usd = float(env["AGENTIK_AUGGIE_USED_USD"])
+        except ValueError:
+            used_usd = None
+    limit_usd = float(credits.get("monthly_limit_usd") or budget_usd or 200.0)
+    used_pct = credits.get("used_percentage")
+
+    if used_usd is not None and limit_usd > 0:
+        frac = max(0.0, min(1.0, float(used_usd) / float(limit_usd)))
+        bname = _classify_fractions(None, frac, None, None, prefs, now)
+        quota_txt = "%s ($%d/$%d mo · %d%%)" % (
+            bname, int(round(float(used_usd))), int(round(limit_usd)), int(round(frac * 100))
+        )
+    elif used_pct is not None:
+        frac = max(0.0, min(1.0, float(used_pct) / 100.0))
+        bname = _classify_fractions(None, frac, None, None, prefs, now)
+        quota_txt = "%s (mo %d%% of $%d)" % (
+            bname, int(round(frac * 100)), int(round(limit_usd))
+        )
+    else:
+        bname = "steady"
+        quota_txt = "steady ($%d/mo cap)" % int(round(budget_usd))
+
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+        tmp = cache_path + ".tmp.%d" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "session_id": sid,
+                    "host": "auggie",
+                    "workspace": workspace,
+                    "model": model_label,
+                    "estimated_tokens": int(tokens),
+                    "ceiling_tokens": int(ceiling),
+                    "mark": mark,
+                    "band": bname,
+                    "updated_at_epoch": round(now, 3),
+                },
+                fh,
+                indent=2,
+            )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+    return {
+        "state_lbl": state_lbl,
+        "state_col": state_col,
+        "model_label": model_label,
+        "tokens": tokens,
+        "ceiling": ceiling,
+        "ratio": ratio,
+        "mark": mark,
+        "bname": bname,
+        "quota_txt": quota_txt,
+        "helpers_txt": None,
+    }
+
+
+def render_statusline(payload, color=True, host="auto", env=None, now=None):
+    """Render the unified single-line status bar across Antigravity, Claude Code, and Auggie."""
+    env = os.environ if env is None else env
+    now = time.time() if now is None else float(now)
+    payload = payload if isinstance(payload, dict) else {}
+    if env.get("NO_COLOR"):
+        color = False
+
+    resolved_host = detect_statusline_host(payload, explicit_host=host, env=env)
+    workspace = _pick_workspace(payload, env=env)
+    repo_label = os.path.basename(workspace.rstrip(os.sep)) or workspace
+    prefs, _ = load_merged_preferences(cwd=workspace, env=env)
+    ctx_cfg = prefs.get("context") or {}
+    cp_pct = float(ctx_cfg.get("checkpoint_pct", 0.80))
+    rs_pct = float(ctx_cfg.get("respawn_pct", 0.90))
+    width = int(payload.get("terminal_width") or 0)
+
+    if resolved_host == "claude":
+        st = _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now)
+    elif resolved_host == "auggie":
+        st = _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env, now)
+    else:
+        st = _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now)
+
+    tokens = st["tokens"]
+    ceiling = st["ceiling"]
+    ratio = st["ratio"]
+    mark = st["mark"]
+    bname = st["bname"]
+    state_lbl = st["state_lbl"]
+    state_col = st["state_col"]
+    model_label = st["model_label"]
+    quota_txt = st["quota_txt"]
+    helpers_txt = st["helpers_txt"]
+
+    mark_col = RED if mark == "RESPAWN" else (YELLOW if mark == "CHECKPOINT" else GREEN)
+    band_col = RED if bname == "reserve" else (YELLOW if bname in ("conserve", "paced") else GREEN)
+
+    ctx_k = int(round(tokens / 1000.0))
+    ceil_k = int(round(ceiling / 1000.0))
+    pct_i = int(round(ratio * 100))
+    bar_str = _bar(ratio, width=8)
+
+    open_g = _count_open_gates(env=env)
     open_q = _count_open_questions(workspace)
+    obs_alert = _observer_alert(env=env, now=now)
 
     if color:
         parts = [
@@ -300,30 +789,32 @@ def render_statusline(payload, color=True, env=None, now=None):
             "band %s" % quota_txt,
         ]
 
-    if running_subs or tasks:
-        parts.append("helpers %d/%d" % (running_subs, tasks))
+    if helpers_txt:
+        parts.append(helpers_txt)
+    if open_g:
+        parts.append("gate %d open" % open_g)
     if open_q:
         parts.append("decisions %d open" % open_q)
+    if obs_alert:
+        parts.append(("%sobs %s%s" % (YELLOW, obs_alert, RESET)) if color else ("obs %s" % obs_alert))
 
     if 0 < width < 110 and len(parts) > 5:
-        # Drop model name first on narrow terminals so ctx + quota always fit.
+        # Drop model name first on narrow terminals so ctx + quota always fit on one line.
         parts.pop(3)
 
     sep = (" %s·%s " % (DIM, RESET)) if color else " · "
-    lines = [sep.join(parts)]
-    obs = _observer_line(env=env, now=now)
-    if obs:
-        lines.append(("%s%s%s" % (DIM, obs, RESET)) if color else obs)
-    return "\n".join(lines)
+    return sep.join(parts)
 
 
 def cmd_statusline(args, out, err):
     _ = err
+    env = getattr(args, "_env", None)
+    host = getattr(args, "host", "auto") or "auto"
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
         payload = {}
-    line = render_statusline(payload, color=(not args.no_color))
+    line = render_statusline(payload, color=(not args.no_color), host=host, env=env)
     out.write(line + "\n")
     return 0

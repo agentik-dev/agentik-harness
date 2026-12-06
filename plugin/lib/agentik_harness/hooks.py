@@ -1,13 +1,18 @@
-"""Antigravity lifecycle hook handlers (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`).
+"""Lifecycle hook handlers for Antigravity (`agy`) and Augment Code (`auggie`).
 
-Follows Antigravity's `hooks.md` contract:
-- Always reads camelCase JSON from `stdin` and writes JSON to `stdout` with exit 0.
-- `PreToolUse` denies unsafe or gated calls via `{"decision": "deny", "reason": "..."}`
-  with exit 0 (since non-zero hook exits fail open in Antigravity).
+Antigravity (`--host agy`, camelCase `hooks.md` contract):
+- Always reads JSON from `stdin` and writes JSON to `stdout` with exit 0.
+- `PreToolUse` denies unsafe or gated calls via `{"decision": "deny", "reason": "..."}`.
 - `SessionStart` and `PreInvocation` render a zero-token inline status banner via
   `injectSteps[].systemMessage.metadata.user_markdown`, adding a model `systemMessage`
-  only when the pacing band or context mark transitions into action (`paced`,
-  `conserve`, `reserve`, `CHECKPOINT`, `RESPAWN`).
+  only when the pacing band or context mark transitions into action.
+
+Auggie (`--host auggie`, `settings.json` hook contract):
+- `SessionStart`, `UserPromptSubmit`, and `Stop` render the unified single-line status
+  bar into top-level `systemMessage` (shown directly to the user in zero model tokens),
+  appending `hookSpecificOutput.additionalContext` only at `CHECKPOINT` or `RESPAWN`.
+- `PreToolUse` blocks edit-gated paths (`DECISIONS.md`, `CLAUDE.md`, `AGENTS.md`) and
+  configured `command_guards`.
 """
 
 import json
@@ -17,12 +22,14 @@ import sys
 
 from .band import collect_band_snapshot, format_band_markdown, state_dir
 from .decisions_bridge import is_gated_path
+from .statusline import render_statusline
 from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
 from .yaml_lite import find_git_top, load_merged_preferences
 
-__all__ = ["cmd_hook", "handle_hook_event"]
+__all__ = ["cmd_hook", "handle_auggie_hook_event", "handle_hook_event"]
 
 OWNER_DOC_NAMES = frozenset({"OPEN-QUESTIONS.md", "HANDOFF.md", "NICE_TO_HAVE.md", "README.md"})
+_SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
 
 def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
@@ -45,7 +52,11 @@ def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
 
 
 def _resolve_hook_workspace(payload):
-    cands = [payload.get("cwd")] + list(payload.get("workspacePaths") or [])
+    cands = [
+        payload.get("cwd"),
+        payload.get("workspace_root"),
+        payload.get("workspaceRoot"),
+    ] + list(payload.get("workspacePaths") or [])
     for c in cands:
         if c and isinstance(c, str):
             top = find_git_top(c)
@@ -223,8 +234,6 @@ def _handle_post_tool_use(payload):
 
 def _handle_post_invocation(payload):
     cwd = payload.get("cwd") or os.getcwd()
-    # Lightweight check on OPEN-QUESTIONS.md if present and modified recently is handled via CLI;
-    # keep PostInvocation silent by default so zero extra tokens are injected.
     _ = cwd
     return {}
 
@@ -247,7 +256,122 @@ def _handle_stop(payload, env=None):
     return {"decision": "stop"}
 
 
-def handle_hook_event(event, payload, env=None):
+def handle_auggie_hook_event(event, payload, env=None):
+    """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
+    env = os.environ if env is None else env
+    payload = dict(payload or {})
+    cwd = _resolve_hook_workspace(payload)
+
+    if event == "PreToolUse":
+        tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tname = str(payload.get("tool_name") or tool.get("name") or "").lower()
+        tinput = (
+            payload.get("tool_input")
+            if isinstance(payload.get("tool_input"), dict)
+            else (tool.get("args") if isinstance(tool.get("args"), dict) else {})
+        )
+        if any(k in tname for k in ("write", "edit", "save", "str-replace", "create")):
+            target = (
+                tinput.get("path")
+                or tinput.get("file_path")
+                or tinput.get("Path")
+                or tinput.get("TargetFile")
+            )
+            if target and env.get("AGENTIK_ALLOW_GATED_EDIT") != "1":
+                gated, gfile = is_gated_path(target, cwd=cwd)
+                if gated:
+                    why = (
+                        "%s is protected by %s; update DECISIONS.md through `agentik decisions` "
+                        "and regenerate via `agentik harness render` rather than editing directly."
+                        % (os.path.basename(str(target)), gfile)
+                    )
+                    return {
+                        "continue": False,
+                        "stopReason": why,
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": why,
+                        },
+                    }
+        if tname in ("bash", "launch-process", "run_command", "shell"):
+            cmd_line = str(
+                tinput.get("command") or tinput.get("CommandLine") or ""
+            )
+            why = _check_command_guards(cmd_line, cwd, env=env)
+            if why:
+                return {
+                    "continue": False,
+                    "stopReason": why,
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": why,
+                    },
+                }
+        return {"continue": True}
+
+    if event in ("SessionStart", "UserPromptSubmit", "PreInvocation", "Stop"):
+        payload.setdefault("hook_event_name", event)
+        line = render_statusline(payload, color=True, host="auggie", env=env)
+        sid = str(
+            payload.get("session_id")
+            or payload.get("conversation_id")
+            or payload.get("conversationId")
+            or env.get("AUGMENT_SESSION_ID")
+            or os.path.basename(cwd.rstrip(os.sep))
+            or "default"
+        )
+        safe_sid = _SAFE_ID_RE.sub("_", sid)[:96] or "default"
+        cpath = os.path.join(state_dir(env), "statusline", "auggie-%s.json" % safe_sid)
+        notice = ""
+        if os.path.isfile(cpath):
+            try:
+                with open(cpath, encoding="utf-8") as fh:
+                    cdoc = json.load(fh)
+                mark = cdoc.get("mark", "OK")
+                tok_k = int(round((cdoc.get("estimated_tokens") or 0) / 1000.0))
+                ceil_k = int(round((cdoc.get("ceiling_tokens") or 140000) / 1000.0))
+                if mark == "RESPAWN":
+                    notice = (
+                        "Agentik context meter reached RESPAWN (%dk/%dk tokens). "
+                        "Write a concise sitting handover in history/sittings/ and start a fresh session rather than compacting."
+                        % (tok_k, ceil_k)
+                    )
+                elif mark == "CHECKPOINT" and event in ("SessionStart", "UserPromptSubmit"):
+                    notice = (
+                        "Agentik context meter reached CHECKPOINT (%dk/%dk tokens). "
+                        "Finish the current unit cleanly and prepare handover before %dk."
+                        % (tok_k, ceil_k, int(round(ceil_k * 0.9)))
+                    )
+            except (OSError, ValueError):
+                pass
+        resp = {"systemMessage": line, "continue": True}
+        if notice and event in ("SessionStart", "UserPromptSubmit"):
+            resp["hookSpecificOutput"] = {
+                "hookEventName": event,
+                "additionalContext": notice,
+            }
+        return resp
+
+    return {"continue": True}
+
+
+def handle_hook_event(event, payload, env=None, host="auto"):
+    resolved = host
+    if resolved == "auto":
+        if event == "UserPromptSubmit" or (
+            isinstance(payload, dict)
+            and ("tool_input" in payload or "hook_event_name" in payload)
+            and "conversationId" not in payload
+        ):
+            resolved = "auggie"
+        else:
+            resolved = "agy"
+
+    if resolved == "auggie":
+        return handle_auggie_hook_event(event, payload, env=env)
+
     if event in ("SessionStart", "PreInvocation"):
         return _handle_session_or_pre_invocation(event, payload, env=env)
     if event == "PreToolUse":
@@ -264,11 +388,13 @@ def handle_hook_event(event, payload, env=None):
 
 def cmd_hook(args, out, err):
     _ = err
+    env = getattr(args, "_env", None)
+    host = getattr(args, "host", "auto") or "auto"
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
         payload = {}
-    resp = handle_hook_event(args.event, payload)
+    resp = handle_hook_event(args.event, payload, env=env, host=host)
     out.write(json.dumps(resp) + "\n")
     return 0

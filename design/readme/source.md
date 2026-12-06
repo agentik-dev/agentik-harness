@@ -29,7 +29,7 @@ You keep starting each host the native way; `agentik harness sync` translates on
 | Host | How you start a session | What runs natively | What `agentik-harness` provides |
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup, wires the unified single-line `statusLine` bar into `~/.claude/settings.json`, and shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
-| Antigravity (`agy`) | `agy` or the Antigravity editor directly (no wrapper) | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, four skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
+| Antigravity (`agy`) | `agentik harness session` (in-tab `RESPAWN`), `agy`, or the editor | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, five skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
 | Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
 
 Nothing requires two hosts to run in the same checkout at the same time.
@@ -70,7 +70,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `spawn [PROMPT] [-p TEXT] [-f FILE] [--title T] [--model M] [--dry-run]` | creates a new Antigravity conversation in the active project via `ConversationService/CreateConversation` | new local conversation (nothing under `--dry-run`) |
 | `respawn (--charter FILE \| --ephemeral \| --handover FILE) [--mode interactive\|unattended] [--state FILE] [--archive] [--force] [--dry-run] [--json]` | starts a successor conversation via `ConversationService/CreateConversation` (orient-and-park or `Next act` prompt), tags the predecessor `handed-over`, and links both in `meter.json`; an unreachable server keeps the handover and prints a fallback launch line | new local conversation and `sessions/<cid>/meter.json` (nothing under `--dry-run`) |
 | `run-bounded [--max-bytes N] [--head N] [--tail N] [--label L] -- CMD...` | runs a noisy command, spills its merged output to a log, and prints at most 4,096 B, keeping the command's exit code | `sessions/<cid>/logs/<step>-<slug>.log` (0600) |
-| `session [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [-- AGY-ARGS]` | runs `agy` on the terminal and, after a handover, starts `agy -r <successor_cid>` in the same pane on `/exit` (or after a quiet settle under `--auto-rotate`) | `launches/<launch_id>.json` |
+| `session [--host auto\|agy\|claude\|auggie] [--exec] [--auto-rotate] [--headless] [--quiet-seconds N] [--max-rotations N] [--agy BIN] [-- HOST-ARGS]` | launches the configured host session (`--host`, `$AGENTIK_HOST`, or `defaults.host`); on `agy`, re-attaches in the same tab to `agy -r <successor_cid>` after a `RESPAWN` handover (`/exit`, `--auto-rotate`, or `--exec`), and on `claude` delegates to `agentik-session run` or `claude` | `launches/<launch_id>.json` |
 | `statusline [--host auto\|agy\|claude\|auggie] [--no-color]` | renders the unified single-line TUI status bar across Antigravity, Claude Code, and Auggie from `stdin` JSON | `sessions/<cid>/meter.json` (`agy`) or `statusline/` (`auggie`) |
 | `hook [--host auto\|agy\|auggie] <SessionStart\|UserPromptSubmit\|PreInvocation\|PostInvocation\|PreToolUse\|PostToolUse\|Stop>` | native Antigravity and Auggie lifecycle hook handler reading JSON on `stdin` and emitting JSON on `stdout` | `sessions/<cid>/meter.json` or `statusline/` |
 | `describe --json \| describe config --json [KEY] \| describe sources --json` | emits `agentik.describe/1`, `agentik.config/1`, or `agentik.sources/1` | nothing |
@@ -98,7 +98,7 @@ agentik harness spawn --title "Orientation" -f brief.md
 agentik harness respawn --charter history/sittings/2026-12-05-1.md
 agentik harness respawn --ephemeral --mode interactive  # hand over from $XDG_STATE_HOME/.../handover.md
 agentik harness run-bounded -- make check              # 4 KB summary, full log on disk
-agentik harness session --model pro                    # agy that switches panes on /exit after handover
+agentik harness session --model pro                    # launch configured host (defaults.host) with in-tab RESPAWN
 # inside any agy CLI session, turn on the live bottom banner:
 #   /statusline ~/.local/bin/agentik-harness statusline
 ```
@@ -110,7 +110,7 @@ Preferences resolve across five layers from lowest to highest, and the layer nea
 | Layer | Path | Travels with repo | Typical use |
 | --- | --- | --- | --- |
 | `default` | `DEFAULT_PREFERENCES` in `yaml_lite.py` | yes (code) | 350K ceiling, S3 cutoff, 80% reversible confidence, smooth pacing marks |
-| `user` | `~/.config/agentik/preferences.yaml` | no | personal defaults across every tree and host |
+| `user` | `~/.config/agentik/config.yaml` / `preferences.yaml` | no | personal defaults (`defaults.host`, pacing, ceilings) across every tree and host |
 | `tree` | `<tree>/.agentik/config.yaml` | no | shared rules and `command_guards` across a multi-repo organisation folder |
 | `repo` | `<repo>/.agentik/config.yaml` | yes | repository-committed overrides and device guards |
 | `local` | `<repo>/.agentik/config.local.yaml` | no (gitignored) | temporary per-checkout overrides |
@@ -187,7 +187,7 @@ Stdlib `unittest`, run under both Python 3.12 and macOS `/usr/bin/python3` (3.9 
 | `RespawnHandoverTest` | `--charter`, `--ephemeral`, and `--handover` sources, `--mode` resolution, mocked `ConversationService`, unreachable-server fallback, safe ids, locked meter writes, and the `HANDED` statusline |
 | `StopHandoverTest`, `SwarmWaveGuardTest`, `StaleWakeupTest`, `SwarmWorkerTest`, `ThinGuardsTest` | every `Stop` predicate, the at-most-once latch, roster tracking, 245K and 450K guards, stale-wakeup termination, worker exemption, and opt-in guards |
 | `RunBoundedTest` | spill fidelity, the byte cap, and exit-code preservation |
-| `SessionLoopTest` | fake `agy` children: launch binding, flag stripping, clean exit with and without a successor, `termios` restore on `SIGTERM`, auto-rotate, and the 24 h cap |
+| `SessionLoopTest` | host resolution (`defaults.host`, `$AGENTIK_HOST`, `--host`), `claude`/`auggie` dispatch, `agy` launch binding, `--exec` reattach, `termios` restore on `SIGTERM`, auto-rotate, and the 24 h cap |
 
 `make check` runs under `scripts/bounded`, in order: `test` (3.12 and 3.9 floor), `lint` (`compileall` and `scripts/readme-top`), `doclint` (`scripts/doclint` and `scripts/recordlint`), `hygiene` (`vendored.sha256`, `doclint` sha256, and `scripts/hygiene`), `plugin-version-check`, `descriptions`, `decisions` (`render --check` on both `CLAUDE.md` and `AGENTS.md`), `rendered.sha256` freshness, and the tracked em-dash check.
 
@@ -207,7 +207,7 @@ Each README is rendered from its source, and the sidecar `design/readme/rendered
 
 ## Status
 
-Status: version `0.2.3`, rendered `2026-12-06`, `115` unittest cases.
+Status: version `0.2.4`, rendered `2026-12-06`, `121` unittest cases.
 
 | Surface | State |
 | --- | --- |

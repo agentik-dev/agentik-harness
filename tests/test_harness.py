@@ -554,7 +554,28 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         with open(os.path.join(self.plugin_dir, "rules", "AGENTS.md"), encoding="utf-8") as fh:
             agy_rules_text = fh.read()
         self.assertIn("cli-ux", agy_rules_text)
+        self.assertIn("One Designer/Coordinator per project tree", agy_rules_text)
+        self.assertIn("3,000", agy_rules_text)
+        self.assertIn("since=<last_seen_seq>", agy_rules_text)
+        self.assertIn("agentik harness session", agy_rules_text)
+        self.assertNotIn("agentik harness agy", agy_rules_text)
         self.assertNotIn("\u2014", agy_rules_text)
+        for sk in ("cli-ux", "decisions", "respeak", "session", "unattended"):
+            sk_path = os.path.join(self.plugin_dir, "skills", sk, "SKILL.md")
+            with open(sk_path, encoding="utf-8") as fh:
+                sk_text = fh.read()
+            self.assertNotIn("\u2014", sk_text, sk)
+            self.assertNotIn("agentik harness agy", sk_text, sk)
+            fm = parse_yaml(sk_text.split("---", 2)[1])
+            self.assertLessEqual(len(str(fm["description"])), 200, sk)
+        with open(os.path.join(self.plugin_dir, "skills", "session", "SKILL.md"), encoding="utf-8") as fh:
+            sess_sk = fh.read()
+        self.assertIn("defaults.host", sess_sk)
+        self.assertIn("250", sess_sk)
+        with open(os.path.join(self.plugin_dir, "skills", "unattended", "SKILL.md"), encoding="utf-8") as fh:
+            unatt_sk = fh.read()
+        self.assertIn("since=<last_seen_seq>", unatt_sk)
+        self.assertIn("3,000", unatt_sk)
         self.assertTrue(
             os.path.isfile(
                 os.path.join(self.plugin_dir, "skills", "unattended", "scripts", "orchestrate.py")

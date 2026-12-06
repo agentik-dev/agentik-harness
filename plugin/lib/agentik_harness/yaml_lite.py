@@ -11,16 +11,25 @@ import os
 
 __all__ = [
     "DEFAULT_PREFERENCES",
+    "HOST_CONFIG_CHOICES",
+    "configured_default_host",
     "deep_merge",
     "dump_yaml",
     "find_git_top",
+    "is_ignored_workspace_path",
     "load_merged_preferences",
     "load_yaml_file",
     "parse_yaml",
+    "resolve_clean_workspace",
 ]
+
+HOST_CONFIG_CHOICES = ("auto", "agy", "claude", "auggie")
 
 DEFAULT_PREFERENCES = {
     "version": 1,
+    "defaults": {
+        "host": "auto",
+    },
     "narrative": {
         "default_mode": "technical",
         "tech_level": 4,
@@ -345,12 +354,113 @@ def find_git_top(start):
         cur = parent
 
 
+def is_ignored_workspace_path(path, env=None):
+    """True when `path` lies under host plugin, config, cache, or state dotdirs."""
+    if not path or not isinstance(path, str):
+        return True
+    env = os.environ if env is None else env
+    expanded = os.path.expanduser(path)
+    norm = os.path.abspath(expanded)
+    real = os.path.realpath(norm)
+    bad_roots = []
+    home = env.get("HOME") or os.path.expanduser("~")
+    if home:
+        for h in (os.path.abspath(home), os.path.realpath(home)):
+            for sub in (".gemini", ".claude", ".local", ".config", ".augment", ".cache"):
+                bad_roots.append(os.path.join(h, sub))
+    for key in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "AGENTIK_AGY_PLUGIN_DIR"):
+        val = env.get(key)
+        if val:
+            v_exp = os.path.expanduser(val)
+            bad_roots.append(os.path.abspath(v_exp))
+            bad_roots.append(os.path.realpath(v_exp))
+    for root in bad_roots:
+        if not root:
+            continue
+        for cand in (norm, real):
+            if cand == root or cand.startswith(root + os.sep):
+                return True
+    for marker in (
+        os.sep + ".gemini" + os.sep,
+        os.sep + ".claude" + os.sep + "plugins" + os.sep,
+    ):
+        if marker in (norm + os.sep) or marker in (real + os.sep):
+            return True
+    return False
+
+
+def _safe_getcwd():
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
+
+
+def resolve_clean_workspace(candidates, env=None, fallback_workspaces=()):
+    """Resolve a repository/workspace path, skipping host/plugin/state dotdirs (`~/.gemini`, etc.)."""
+    env = os.environ if env is None else env
+    cands = [c for c in (candidates or ()) if c and isinstance(c, str)]
+    for c in cands:
+        if is_ignored_workspace_path(c, env):
+            continue
+        top = find_git_top(c)
+        if top and not is_ignored_workspace_path(top, env):
+            return top
+    for c in cands:
+        if not is_ignored_workspace_path(c, env):
+            return os.path.abspath(os.path.expanduser(c))
+    for fw in (fallback_workspaces or ()):
+        if fw and isinstance(fw, str) and not is_ignored_workspace_path(fw, env):
+            top = find_git_top(fw)
+            if top and not is_ignored_workspace_path(top, env):
+                return top
+            return os.path.abspath(os.path.expanduser(fw))
+    for pwd_cand in (env.get("PWD"), _safe_getcwd()):
+        if pwd_cand and os.path.isdir(pwd_cand) and not is_ignored_workspace_path(pwd_cand, env):
+            top = find_git_top(pwd_cand)
+            if top and not is_ignored_workspace_path(top, env):
+                return top
+            return os.path.abspath(pwd_cand)
+    return ""
+
+
 def _config_home(env):
     xdg = env.get("XDG_CONFIG_HOME")
     if xdg:
         return os.path.abspath(os.path.expanduser(xdg))
     home = env.get("HOME") or os.path.expanduser("~")
     return os.path.join(os.path.abspath(home), ".config")
+
+
+def configured_default_host(prefs):
+    """Extract configured session host from `defaults.host` or `host.default` (default `'auto'`)."""
+    prefs = prefs if isinstance(prefs, dict) else {}
+    defaults_blk = prefs.get("defaults")
+    d_host = ""
+    if isinstance(defaults_blk, dict) and defaults_blk.get("host") is not None:
+        d_host = str(defaults_blk["host"]).strip().lower()
+    host_blk = prefs.get("host")
+    h_default = ""
+    if isinstance(host_blk, dict) and host_blk.get("default") is not None:
+        h_default = str(host_blk["default"]).strip().lower()
+    elif isinstance(host_blk, str) and host_blk.strip():
+        h_default = host_blk.strip().lower()
+    if d_host and d_host != "auto":
+        return d_host
+    if h_default:
+        return h_default
+    return d_host or "auto"
+
+
+def _extract_host_defaults_only(doc):
+    if not isinstance(doc, dict):
+        return {}
+    sub = {}
+    if isinstance(doc.get("defaults"), dict):
+        sub["defaults"] = copy.deepcopy(doc["defaults"])
+    if "host" in doc:
+        sub["host"] = copy.deepcopy(doc["host"])
+    return sub
 
 
 def load_merged_preferences(cwd=None, env=None):
@@ -360,11 +470,25 @@ def load_merged_preferences(cwd=None, env=None):
     merged = copy.deepcopy(DEFAULT_PREFERENCES)
     layers = [{"name": "default", "path": None, "present": True, "travels": False}]
 
-    user_path = os.path.join(_config_home(env), "agentik", "preferences.yaml")
-    user_present = os.path.isfile(user_path)
+    cfg_home = _config_home(env)
+    for sub_cfg in (
+        os.path.join(cfg_home, "agentik", "suite", "config.yaml"),
+        os.path.join(cfg_home, "agentik", "harness", "config.yaml"),
+    ):
+        if os.path.isfile(sub_cfg):
+            merged = deep_merge(merged, _extract_host_defaults_only(load_yaml_file(sub_cfg)))
+
+    prefs_path = os.path.join(cfg_home, "agentik", "preferences.yaml")
+    cfg_path = os.path.join(cfg_home, "agentik", "config.yaml")
+    prefs_present = os.path.isfile(prefs_path)
+    cfg_present = os.path.isfile(cfg_path)
+    user_present = prefs_present or cfg_present
+    user_path = cfg_path if cfg_present else prefs_path
     layers.append({"name": "user", "path": user_path, "present": user_present, "travels": False})
-    if user_present:
-        merged = deep_merge(merged, load_yaml_file(user_path))
+    if prefs_present:
+        merged = deep_merge(merged, load_yaml_file(prefs_path))
+    if cfg_present:
+        merged = deep_merge(merged, load_yaml_file(cfg_path))
 
     top = find_git_top(cwd)
     if top:
@@ -374,6 +498,10 @@ def load_merged_preferences(cwd=None, env=None):
         if tree_present:
             layers.append({"name": "tree", "path": tree_cfg, "present": True, "travels": False})
             merged = deep_merge(merged, load_yaml_file(tree_cfg))
+
+        claude_repo_cfg = os.path.join(top, ".claude", "agentik", "config.yaml")
+        if os.path.isfile(claude_repo_cfg):
+            merged = deep_merge(merged, _extract_host_defaults_only(load_yaml_file(claude_repo_cfg)))
 
         repo_cfg = os.path.join(top, ".agentik", "config.yaml")
         repo_present = os.path.isfile(repo_cfg)

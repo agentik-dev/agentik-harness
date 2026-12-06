@@ -15,14 +15,20 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX hosts run without the meter lock
     fcntl = None
 
-from .yaml_lite import find_git_top, load_merged_preferences
+from .yaml_lite import find_git_top, is_ignored_workspace_path, load_merged_preferences
 
 __all__ = [
+    "COMPACTION_DROP_CEILING",
+    "COMPACTION_PREV_FLOOR",
     "bucket_for_model",
     "classify_band",
     "cmd_band",
     "collect_band_snapshot",
+    "extract_agy_pid",
+    "extract_launch_id",
+    "extract_parent_cid",
     "format_band_markdown",
+    "is_interactive_wrapper",
     "modify_meter",
     "parse_iso_epoch",
     "patch_meter",
@@ -35,7 +41,50 @@ __all__ = [
 ]
 
 SEVEN_DAYS_SECONDS = 7 * 86400
+COMPACTION_PREV_FLOOR = 350000
+COMPACTION_DROP_CEILING = 60000
 _O_SERIES_RE = re.compile(r"\bo[134](?:-|\b)", re.I)
+_LAUNCH_ID_RE = re.compile(r"\A[A-Za-z0-9-]{8,64}\Z")
+
+
+def extract_launch_id(env=None):
+    env = os.environ if env is None else env
+    raw = str(env.get("AGENTIK_LAUNCH_ID") or "").strip()
+    return raw if raw and _LAUNCH_ID_RE.match(raw) else None
+
+
+def extract_parent_cid(payload):
+    if not isinstance(payload, dict):
+        return None
+    for key in ("parentConversationId", "parent_conversation_id", "parentCid", "parent_cid"):
+        val = payload.get(key)
+        if val and valid_conversation_id(val):
+            return str(val)
+    return None
+
+
+def extract_agy_pid(payload=None):
+    if isinstance(payload, dict):
+        for key in ("agyPid", "agy_pid", "clientPid", "client_pid"):
+            val = payload.get(key)
+            if val is not None:
+                try:
+                    pid = int(val)
+                    if pid > 0:
+                        return pid
+                except (TypeError, ValueError):
+                    pass
+    ppid = os.getppid()
+    return ppid if ppid and ppid > 1 else None
+
+
+def is_interactive_wrapper(env=None):
+    env = os.environ if env is None else env
+    return bool(
+        str(env.get("AGENTIK_INTERACTIVE_WRAPPER") or "") == "1"
+        or extract_launch_id(env)
+        or env.get("AGENTIK_SUPERVISOR_PID")
+    )
 
 
 def bucket_for_model(model):
@@ -488,13 +537,17 @@ def _estimate_transcript_tokens(transcript_path):
 
 
 def update_meter(conversation_id, transcript_path=None, workspace=None, model_name=None,
-                 prefs=None, env=None, band_name=None, band_info=None):
+                 prefs=None, env=None, band_name=None, band_info=None,
+                 agy_pid=None, launch_id=None, parent_cid=None):
     prefs = prefs or {}
     ctx_cfg = prefs.get("context") or {}
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
     cp_pct = float(ctx_cfg.get("checkpoint_pct", 0.80))
     rs_pct = float(ctx_cfg.get("respawn_pct", 0.90))
 
+    has_transcript = bool(
+        transcript_path and os.path.isfile(transcript_path) and os.path.getsize(transcript_path) > 0
+    )
     tokens = _estimate_transcript_tokens(transcript_path)
     ratio = round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
@@ -505,6 +558,7 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         mark = "OK"
 
     cid = conversation_id or (env or os.environ).get("ANTIGRAVITY_CONVERSATION_ID") or "local"
+    now_ep = round(time.time(), 3)
     fields = {
         "conversation_id": cid,
         "model": model_name,
@@ -514,17 +568,53 @@ def update_meter(conversation_id, transcript_path=None, workspace=None, model_na
         "mark": mark,
         "band": band_name or (band_info or {}).get("band"),
         "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "updated_at_epoch": now_ep,
     }
 
     def merge(prev):
         doc = dict(prev)
+        prev_tokens = int(prev.get("estimated_tokens") or 0)
+        compacted = int(prev.get("compacted_count") or 0)
         doc.update(fields)
-        doc["workspace"] = workspace or prev.get("workspace") or os.getcwd()
+        if not has_transcript and prev_tokens > 0 and tokens == 0:
+            doc["estimated_tokens"] = prev_tokens
+            doc["ratio"] = round(prev_tokens / float(ceiling), 4) if ceiling > 0 else 0.0
+        if (
+            has_transcript
+            and prev_tokens >= COMPACTION_PREV_FLOOR
+            and 0 < tokens < COMPACTION_DROP_CEILING
+            and not prev.get("successor_cid")
+        ):
+            compacted += 1
+            doc["compacted_count"] = compacted
+            doc["pre_compaction_tokens"] = prev_tokens
+            doc["last_compacted_at_epoch"] = now_ep
+        elif compacted > 0:
+            doc["compacted_count"] = compacted
+        if compacted > 0:
+            doc["mark"] = "RESPAWN"
+
+        prev_ws = prev.get("workspace") or ""
+        if prev_ws and is_ignored_workspace_path(prev_ws, env):
+            prev_ws = ""
+        cand_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
+        try:
+            cwd_now = os.getcwd()
+        except OSError:
+            cwd_now = ""
+        fallback_ws = "" if (not cwd_now or is_ignored_workspace_path(cwd_now, env)) else cwd_now
+        doc["workspace"] = cand_ws or prev_ws or fallback_ws
         doc["model"] = model_name or prev.get("model") or "auto"
         doc["last_notified_mark"] = prev.get("last_notified_mark", "OK")
         doc["last_notified_band"] = prev.get("last_notified_band", "steady")
         doc["band"] = fields["band"] or prev.get("band", "steady")
-        doc.setdefault("started_at_epoch", round(time.time(), 3))
+        doc.setdefault("started_at_epoch", now_ep)
+        if agy_pid is not None:
+            doc["agy_pid"] = int(agy_pid)
+        if launch_id:
+            doc["launch_id"] = str(launch_id)
+        if parent_cid and valid_conversation_id(parent_cid):
+            doc["parent_cid"] = str(parent_cid)
         if band_info:
             doc["quota_bucket"] = band_info.get("bucket") or prev.get("quota_bucket", "gemini")
             if band_info.get("source_available"):
@@ -602,10 +692,16 @@ def _count_open_gates(env=None):
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,
-                          env=None, model=None):
-    cwd = os.getcwd() if cwd is None else os.path.abspath(cwd)
+                          env=None, model=None, agy_pid=None, launch_id=None, parent_cid=None):
     env = os.environ if env is None else env
-    prefs, _layers = load_merged_preferences(cwd=cwd, env=env)
+    try:
+        raw_cwd = os.getcwd()
+    except OSError:
+        raw_cwd = "."
+    pref_cwd = os.path.abspath(cwd) if cwd else raw_cwd
+    raw_ws = cwd if cwd is not None else raw_cwd
+    clean_ws = "" if (not raw_ws or is_ignored_workspace_path(raw_ws, env)) else os.path.abspath(raw_ws)
+    prefs, _layers = load_merged_preferences(cwd=pref_cwd, env=env)
     ttl = int((prefs.get("pacing") or {}).get("cache_ttl_seconds", 180))
     raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     meter = read_meter(conversation_id=conversation_id, env=env)
@@ -615,13 +711,31 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         meter, _ = update_meter(
             conversation_id=conversation_id,
             transcript_path=transcript_path,
-            workspace=cwd,
+            workspace=clean_ws,
             model_name=model,
             prefs=prefs,
             env=env,
             band_name=band_info["band"],
             band_info=band_info,
+            agy_pid=agy_pid,
+            launch_id=launch_id,
+            parent_cid=parent_cid,
         )
+    elif conversation_id and valid_conversation_id(conversation_id) and conversation_id != "local" and meter is not None:
+        live_patch = {}
+        if agy_pid is not None and meter.get("agy_pid") != int(agy_pid):
+            live_patch["agy_pid"] = int(agy_pid)
+        if launch_id and meter.get("launch_id") != str(launch_id):
+            live_patch["launch_id"] = str(launch_id)
+        if parent_cid and valid_conversation_id(parent_cid) and meter.get("parent_cid") != str(parent_cid):
+            live_patch["parent_cid"] = str(parent_cid)
+        prev_ws = meter.get("workspace") or ""
+        if prev_ws and is_ignored_workspace_path(prev_ws, env):
+            live_patch["workspace"] = clean_ws
+        elif not prev_ws and clean_ws:
+            live_patch["workspace"] = clean_ws
+        if live_patch:
+            meter = patch_meter(conversation_id, live_patch, env=env, create=False) or meter
     if meter is None:
         ceiling = int((prefs.get("context") or {}).get("ceiling_tokens", 350000))
         meter = {
@@ -637,7 +751,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
         "band": band_info,
         "context": meter,
         "open_gates": _count_open_gates(env=env),
-        "open_questions": _count_open_questions(cwd),
+        "open_questions": _count_open_questions(clean_ws) if clean_ws else 0,
     }
 
 

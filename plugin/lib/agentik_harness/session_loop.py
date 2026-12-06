@@ -30,8 +30,13 @@ import threading
 import time
 import uuid
 
-from .band import read_meter, state_dir, valid_conversation_id
-from .yaml_lite import load_merged_preferences
+from .band import patch_meter, read_meter, state_dir, valid_conversation_id
+from .yaml_lite import (
+    HOST_CONFIG_CHOICES,
+    configured_default_host,
+    is_ignored_workspace_path,
+    load_merged_preferences,
+)
 
 try:
     import termios
@@ -43,6 +48,7 @@ __all__ = [
     "bind_launch",
     "cmd_session",
     "launch_path",
+    "resolve_session_host",
     "strip_pinning_flags",
 ]
 
@@ -86,9 +92,18 @@ def bind_launch(conversation_id, workspace=None, env=None, agy_pid=None):
         doc = {}
     if doc.get("conversation_id") == conversation_id and doc.get("agy_pid") == (agy_pid or os.getppid()):
         return path
+    clean_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
+    prev_ws = doc.get("workspace") or ""
+    if prev_ws and is_ignored_workspace_path(prev_ws, env):
+        prev_ws = ""
+    try:
+        cwd_now = os.getcwd()
+    except OSError:
+        cwd_now = ""
+    fallback_ws = "" if (not cwd_now or is_ignored_workspace_path(cwd_now, env)) else cwd_now
     doc.update({
         "conversation_id": conversation_id,
-        "workspace": workspace or doc.get("workspace") or os.getcwd(),
+        "workspace": clean_ws or prev_ws or fallback_ws,
         "agy_pid": agy_pid or os.getppid(),
         "supervisor_pid": int(env.get("AGENTIK_SUPERVISOR_PID") or 0) or None,
         "bound_at": round(time.time(), 3),
@@ -133,17 +148,127 @@ def _pinned_conversation(args):
     return None
 
 
+def _meter_bound_conversation(launch_id, env=None):
+    """Fallback: newest `sessions/<cid>/meter.json` carrying `launch_id`."""
+    if not launch_id:
+        return None
+    sdir = os.path.join(state_dir(env), "sessions")
+    if not os.path.isdir(sdir):
+        return None
+    best_cid = None
+    best_ts = -1.0
+    try:
+        entries = os.listdir(sdir)
+    except OSError:
+        return None
+    for cid in entries:
+        if not valid_conversation_id(cid) or cid == "local":
+            continue
+        mpath = os.path.join(sdir, cid, "meter.json")
+        if not os.path.isfile(mpath):
+            continue
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if not isinstance(doc, dict) or doc.get("launch_id") != launch_id:
+                continue
+            ts = float(doc.get("updated_at_epoch") or os.path.getmtime(mpath) or 0.0)
+        except (OSError, ValueError, TypeError):
+            continue
+        if ts >= best_ts:
+            best_ts = ts
+            best_cid = cid
+    return best_cid
+
+
+def _search_path(env):
+    raw = env.get("PATH", "")
+    home = env.get("HOME") or os.path.expanduser("~")
+    hbin = os.path.join(home, ".local", "bin") if home else ""
+    if hbin and os.path.isdir(hbin) and hbin not in raw.split(os.pathsep):
+        return "%s%s%s" % (raw, os.pathsep, hbin) if raw else hbin
+    return raw
+
+
+def resolve_session_host(explicit_host=None, prefs=None, env=None, agy_opt=None):
+    """Resolve `(host, source)` in priority order: `--host` > `$AGENTIK_HOST` > `defaults.host` > `auto`."""
+    env = os.environ if env is None else env
+    if explicit_host is not None:
+        exp = str(explicit_host).strip().lower()
+        if exp not in HOST_CONFIG_CHOICES:
+            raise ValueError(
+                "invalid --host %r (expected agy, claude, auggie, or auto)" % explicit_host
+            )
+        if exp != "auto":
+            return exp, "flag"
+    else:
+        env_host = str(env.get("AGENTIK_HOST") or "").strip().lower()
+        if env_host:
+            if env_host not in HOST_CONFIG_CHOICES:
+                raise ValueError(
+                    "invalid $AGENTIK_HOST=%r (expected agy, claude, auggie, or auto)"
+                    % env.get("AGENTIK_HOST")
+                )
+            if env_host != "auto":
+                return env_host, "env"
+        else:
+            cfg_host = configured_default_host(prefs)
+            if cfg_host not in HOST_CONFIG_CHOICES:
+                raise ValueError(
+                    "invalid defaults.host %r in config (expected agy, claude, auggie, or auto)"
+                    % cfg_host
+                )
+            if cfg_host != "auto":
+                return cfg_host, "config"
+
+    if agy_opt or env.get("AGY_BIN") or env.get("ANTIGRAVITY_CONVERSATION_ID") or env.get("ANTIGRAVITY_LS_ADDRESS"):
+        return "agy", "auto"
+    if env.get("CLAUDE_CODE_SESSION_ID"):
+        return "claude", "auto"
+    if env.get("AUGMENT_SESSION_ID") or env.get("AUGGIE_SESSION_ID"):
+        return "auggie", "auto"
+
+    spath = _search_path(env)
+    has_agy = bool(shutil.which("agy", path=spath))
+    has_claude = bool(
+        env.get("CLAUDE_BIN")
+        or env.get("AGENTIK_SESSION_BIN")
+        or shutil.which("claude", path=spath)
+        or shutil.which("agentik-session", path=spath)
+    )
+    has_auggie = bool(env.get("AUGGIE_BIN") or shutil.which("auggie", path=spath))
+    if has_agy and not has_claude:
+        return "agy", "auto"
+    if has_claude and not has_agy:
+        return "claude", "auto"
+    if has_agy and has_claude:
+        home = env.get("HOME") or os.path.expanduser("~")
+        agy_pdir = env.get("AGENTIK_AGY_PLUGIN_DIR") or os.path.join(
+            home, ".gemini", "config", "plugins", "agentik-agy"
+        )
+        cdir = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
+        agy_ready = os.path.isfile(os.path.join(agy_pdir, "plugin.json"))
+        claude_ready = os.path.isfile(os.path.join(cdir, "plugins", "installed_plugins.json"))
+        if claude_ready and not agy_ready:
+            return "claude", "auto"
+        return "agy", "auto"
+    if has_auggie:
+        return "auggie", "auto"
+    return "agy", "auto"
+
+
 class SessionSupervisor(object):
     """One launch chain: spawn `agy`, wait or poll, hop to the successor, repeat."""
 
     def __init__(self, agy_args, agy_bin="agy", env=None, auto_rotate=False, headless=False,
-                 quiet_seconds=30, floor_seconds=600, max_rotations=12, tty_fd=None,
-                 out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None):
+                 exec_reattach=False, quiet_seconds=30, floor_seconds=600, max_rotations=12,
+                 tty_fd=None, out=None, err=None, poll_interval=1.0, kill_grace=3.0, clock=None):
         self.env = dict(os.environ if env is None else env)
         self.args = list(agy_args)
         self.agy_bin = agy_bin
         self.auto_rotate = bool(auto_rotate or headless)
         self.headless = bool(headless)
+        self.exec_reattach = bool(exec_reattach)
         self.quiet_seconds = float(quiet_seconds)
         self.floor_seconds = float(floor_seconds)
         self.max_rotations = int(max_rotations)
@@ -160,6 +285,7 @@ class SessionSupervisor(object):
         self.hop_started = None
         self.tty_restored = False
         self.stop_signal = None
+        self._pending_exec = None
 
     # terminal state
 
@@ -190,6 +316,8 @@ class SessionSupervisor(object):
         env["AGENTIK_SUPERVISOR_PID"] = str(os.getpid())
         if self.headless:
             env["AGENTIK_SESSION_MODE"] = "unattended"
+        else:
+            env["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
         return env
 
     def bound_conversation(self):
@@ -203,13 +331,17 @@ class SessionSupervisor(object):
         if cid and valid_conversation_id(cid):
             return cid
         pinned = _pinned_conversation(self.args)
-        return pinned if pinned and valid_conversation_id(pinned) else None
+        if pinned and valid_conversation_id(pinned):
+            return pinned
+        return _meter_bound_conversation(self.launch_id, self.env)
 
     def successor(self):
         cid = self.bound_conversation()
         meter = read_meter(cid, self.env) if cid else None
         succ = str((meter or {}).get("successor_cid") or "")
         if succ and succ != cid and valid_conversation_id(succ):
+            if (meter or {}).get("successor_attached_at"):
+                return cid, None, meter
             return cid, succ, meter
         return cid, None, meter
 
@@ -362,11 +494,23 @@ class SessionSupervisor(object):
             previous[sig] = signal.signal(sig, on_signal)
         previous[signal.SIGINT] = signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
-            return self._loop()
+            rc = self._loop()
         finally:
             for sig, handler in previous.items():
                 signal.signal(sig, handler)
             self.restore_tty()
+        if self._pending_exec is not None:
+            exe, argv = self._pending_exec
+            self._pending_exec = None
+            os.environ["AGENTIK_LAUNCH_ID"] = self.launch_id
+            os.environ.pop("AGENTIK_SUPERVISOR_PID", None)
+            os.environ.pop("AGENTIK_INTERACTIVE_WRAPPER", None)
+            try:
+                os.execvp(exe, argv)
+            except OSError as exc:
+                self.err.write("agentik session: cannot exec %s: %s\n" % (exe, exc))
+                return 127
+        return rc
 
     def _loop(self):
         while True:
@@ -387,7 +531,10 @@ class SessionSupervisor(object):
                 self.err.write("agentik session: not switching to %s: %s; resume it with:\n" % (succ, why))
                 self.err.write("    %s\n" % self._attach_line(meter, succ))
                 return rc if rc >= 0 else 0
-            self.rotations.append(self.clock())
+            now_ts = self.clock()
+            self.rotations.append(now_ts)
+            if cid:
+                patch_meter(cid, {"successor_attached_at": round(now_ts, 3)}, env=self.env, create=False)
             handover = (meter or {}).get("handover_path") or "its handover"
             self.out.write("Agentik: attached to successor %s from %s\n" % (succ, handover))
             self.out.flush()
@@ -396,6 +543,9 @@ class SessionSupervisor(object):
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
             self._record_launch({"predecessor_cid": cid, "conversation_id": succ,
                                  "rotations": list(self.rotations)})
+            if self.exec_reattach:
+                self._pending_exec = (self.agy_bin, [self.agy_bin] + hop_args)
+                return 0
             self.args = hop_args
 
     @staticmethod
@@ -404,14 +554,63 @@ class SessionSupervisor(object):
         return "cd %s && agy -r %s" % (shlex.quote(ws), succ)
 
 
+def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None):
+    err = err or sys.stderr
+    if exec_reattach:
+        for k, v in env.items():
+            os.environ[k] = str(v)
+        try:
+            os.execvp(cmd_argv[0], cmd_argv)
+        except OSError as exc:
+            err.write("agentik session: cannot start %s: %s\n" % (cmd_argv[0], exc))
+            return 127
+    try:
+        proc = subprocess.run(cmd_argv, env=dict(env))
+    except OSError as exc:
+        err.write("agentik session: cannot start %s: %s\n" % (cmd_argv[0], exc))
+        return 127
+    return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+
+
 def cmd_session(args, out, err):
     env = getattr(args, "_env", None)
     env = os.environ if env is None else env
-    agy_args = list(args.agy_args or [])
-    if agy_args and agy_args[0] == "--":
-        agy_args = agy_args[1:]
-    agy_bin = args.agy or env.get("AGY_BIN") or shutil.which("agy", path=env.get("PATH")) or "agy"
-    prefs, _ = load_merged_preferences(cwd=os.getcwd(), env=env)
+    host_args = list(args.agy_args or [])
+    if host_args and host_args[0] == "--":
+        host_args = host_args[1:]
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "."
+    prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+    try:
+        resolved_host, _source = resolve_session_host(
+            explicit_host=getattr(args, "host", None),
+            prefs=prefs,
+            env=env,
+            agy_opt=getattr(args, "agy", None),
+        )
+    except ValueError as exc:
+        err.write("agentik session: %s\n" % exc)
+        return 2
+
+    spath = _search_path(env)
+    exec_mode = bool(getattr(args, "exec_reattach", False))
+
+    if resolved_host == "claude":
+        sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
+        if sess_bin:
+            cmd_argv = [sess_bin, "run"] + host_args
+        else:
+            claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
+            cmd_argv = [claude_bin] + host_args
+        return _run_host_passthrough(cmd_argv, env=env, exec_reattach=exec_mode, err=err)
+
+    if resolved_host == "auggie":
+        auggie_bin = env.get("AUGGIE_BIN") or shutil.which("auggie", path=spath) or "auggie"
+        return _run_host_passthrough([auggie_bin] + host_args, env=env, exec_reattach=exec_mode, err=err)
+
+    agy_bin = getattr(args, "agy", None) or env.get("AGY_BIN") or shutil.which("agy", path=spath) or "agy"
     ctx = prefs.get("context") or {}
     auto = bool(args.auto_rotate or ctx.get("auto_rotate_tui", False))
     tty_fd = sys.stdin.fileno() if hasattr(sys.stdin, "fileno") else None
@@ -420,16 +619,17 @@ def cmd_session(args, out, err):
             tty_fd = None
     except (OSError, ValueError):
         tty_fd = None
-    if args.headless and tty_fd is not None and not agy_args:
-        err.write("agentik session: --headless needs agy print-mode flags, for example:\n")
+    if args.headless and tty_fd is not None and not host_args:
+        err.write("agentik session: --headless needs host print-mode flags, for example:\n")
         err.write("    agentik harness session --headless -- -p 'Run Next act'\n")
         return 2
     sup = SessionSupervisor(
-        agy_args,
+        host_args,
         agy_bin=agy_bin,
         env=env,
         auto_rotate=auto,
         headless=args.headless,
+        exec_reattach=exec_mode,
         quiet_seconds=args.quiet_seconds if args.quiet_seconds is not None
         else ctx.get("auto_rotate_quiet_seconds", 30),
         floor_seconds=ctx.get("min_rotation_floor_seconds", 600),

@@ -38,7 +38,7 @@ HARNESS_ONLY_SUMMARIES = {
     "statusline": "render the unified single-line Agentik TUI status bar for Antigravity, Claude Code, and Auggie",
     "hook": "handle Antigravity and Auggie lifecycle hooks",
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
-    "session": "run agy on this terminal and switch the pane to its successor after a handover",
+    "session": "launch the configured host session (agy, claude, or auggie) with in-tab handover reattachment",
 }
 
 SUITE_VERB_SUMMARIES = {
@@ -107,6 +107,7 @@ HARNESS_ONLY_VERBS = {
     "hook": cmd_hook,
     "run-bounded": cmd_run_bounded,
     "session": cmd_session,
+    "start": cmd_session,
 }
 
 VERBS = dict(HARNESS_ONLY_VERBS)
@@ -243,13 +244,27 @@ def build_parser():
 
     p_sess = subs.add_parser(
         "session",
+        aliases=["start"],
         help=HARNESS_ONLY_SUMMARIES["session"],
         description=(
-            "Run agy directly on this terminal. When the conversation hands over (meter.json "
-            "successor_cid) and agy exits 0 (/exit), restore the terminal and start "
-            "`agy -r <successor_cid>` in the same pane with the same --model/--mode/... flags. "
-            "Exits with agy's exit code."
+            "Launch an interactive session for the resolved host (--host > $AGENTIK_HOST > "
+            "defaults.host in config > auto). On Antigravity, runs on this terminal with "
+            "AGENTIK_INTERACTIVE_WRAPPER=1 and re-attaches in place to `agy -r <successor_cid>` "
+            "after a 315K RESPAWN handover (/exit, --auto-rotate, or --exec). On Claude Code, "
+            "delegates to `agentik-session run` or `claude`; on Auggie, runs `auggie`."
         ),
+    )
+    p_sess.add_argument(
+        "--host", choices=("auto", "agy", "claude", "auggie"), default=None,
+        help="target host (default: $AGENTIK_HOST, then defaults.host in config, else auto)",
+    )
+    p_sess.add_argument(
+        "--exec", dest="exec_reattach", action="store_true",
+        help="replace this wrapper process via execvp when starting or reattaching",
+    )
+    p_sess.add_argument(
+        "--harness-help", action="help",
+        help="show wrapper options and exit (pass -- --help for the host CLI's own help)",
     )
     p_sess.add_argument("--auto-rotate", action="store_true",
                         help="also switch hands-free after the handover sits idle (default: "
@@ -261,7 +276,7 @@ def build_parser():
     p_sess.add_argument("--max-rotations", type=int, default=None, metavar="N",
                         help="rotations allowed per 24 h (default 12)")
     p_sess.add_argument("--agy", default=None, metavar="BIN", help="agy binary (default: $AGY_BIN or PATH)")
-    p_sess.add_argument("agy_args", nargs=argparse.REMAINDER, metavar="-- AGY-ARGS")
+    p_sess.add_argument("agy_args", nargs=argparse.REMAINDER, metavar="-- HOST-ARGS")
 
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")
@@ -280,14 +295,18 @@ def _first_positional(argv):
 
 
 def _insert_passthrough_separator(argv):
-    """For `session` and `run-bounded`, put `--` before the first word that is not our own flag.
+    """For `session` (`start`) and `run-bounded`, put `--` before the first host/command word.
 
-    So `agentik harness session --model pro` passes `--model pro` to agy rather than
-    failing as an unknown option.
+    So `agentik harness session --model pro` passes `--model pro` to the host CLI rather
+    than failing as an unknown wrapper option.
     """
+    sess_own = (
+        {"--auto-rotate", "--headless", "--exec", "--harness-help", "-h", "--help"},
+        {"--host", "--quiet-seconds", "--max-rotations", "--agy"},
+    )
     own = {
-        "session": ({"--auto-rotate", "--headless", "-h", "--help"},
-                    {"--quiet-seconds", "--max-rotations", "--agy"}),
+        "session": sess_own,
+        "start": sess_own,
         "run-bounded": ({"-h", "--help"},
                         {"--max-bytes", "--head", "--tail", "--label", "--conversation-id"}),
     }
@@ -330,7 +349,7 @@ def main(argv=None, out=None, err=None, env=None):
         argv = [argv[1], "--help"]
 
     first = _first_positional(argv)
-    if first in ("session", "run-bounded"):
+    if first in ("session", "start", "run-bounded"):
         argv = _insert_passthrough_separator(argv)
     if first in HARNESS_ONLY_VERBS or first == "describe":
         if first == "describe" and argv[1:2] == ["sources"]:

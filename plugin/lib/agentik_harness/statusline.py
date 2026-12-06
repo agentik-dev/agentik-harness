@@ -12,20 +12,31 @@ import sys
 import time
 
 from .band import (
+    COMPACTION_DROP_CEILING,
+    COMPACTION_PREV_FLOOR,
     SEVEN_DAYS_SECONDS,
     _count_open_gates,
     _count_open_questions,
     _estimate_transcript_tokens,
     _fmt_duration,
     classify_band,
+    extract_agy_pid,
+    extract_launch_id,
+    extract_parent_cid,
+    is_interactive_wrapper,
     modify_meter,
     parse_iso_epoch,
     read_agy_usage,
+    read_meter,
     state_dir,
     valid_conversation_id,
 )
 from .session_loop import bind_launch
-from .yaml_lite import find_git_top, load_merged_preferences
+from .yaml_lite import (
+    is_ignored_workspace_path,
+    load_merged_preferences,
+    resolve_clean_workspace,
+)
 
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
 
@@ -103,7 +114,8 @@ def detect_statusline_host(payload, explicit_host="auto", env=None):
     return "agy"
 
 
-def _pick_workspace(payload, env=None):
+def _resolve_hook_workspace(payload, env=None):
+    payload = payload if isinstance(payload, dict) else {}
     ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
     candidates = [
         ws.get("project_dir"),
@@ -115,19 +127,31 @@ def _pick_workspace(payload, env=None):
     wpaths = payload.get("workspacePaths")
     if isinstance(wpaths, list):
         candidates.extend(wpaths)
-    for c in candidates:
-        if c and isinstance(c, str):
-            top = find_git_top(c)
-            if top:
-                return top
-    for c in candidates:
-        if c and isinstance(c, str):
-            return os.path.abspath(c)
-    if env and env.get("PWD"):
-        top = find_git_top(env["PWD"])
-        if top:
-            return top
-    return os.getcwd()
+    fallbacks = []
+    cid = str(
+        payload.get("conversation_id")
+        or payload.get("conversationId")
+        or payload.get("session_id")
+        or ""
+    )
+    if cid and valid_conversation_id(cid) and cid != "local":
+        cur_meter = read_meter(cid, env=env)
+        if cur_meter and cur_meter.get("workspace"):
+            fallbacks.append(cur_meter["workspace"])
+        parent_from_meter = (cur_meter or {}).get("parent_cid")
+        if parent_from_meter and valid_conversation_id(parent_from_meter):
+            pmeter = read_meter(parent_from_meter, env=env)
+            if pmeter and pmeter.get("workspace"):
+                fallbacks.append(pmeter["workspace"])
+    pcid = extract_parent_cid(payload)
+    if pcid:
+        pmeter = read_meter(pcid, env=env)
+        if pmeter and pmeter.get("workspace"):
+            fallbacks.append(pmeter["workspace"])
+    return resolve_clean_workspace(candidates, env=env, fallback_workspaces=fallbacks)
+
+
+_pick_workspace = _resolve_hook_workspace
 
 
 def _format_model_name(display_name, model_id, fallback="auto"):
@@ -231,29 +255,61 @@ def _bar(ratio, width=8):
     return ("\u2588" * filled) + ("\u2591" * (width - filled))
 
 
-def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=None):
+def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceiling, mark, band_info,
+                            env=None, has_token_reading=True):
     if not cid or not valid_conversation_id(cid):
         return None
     subagents = payload.get("subagents") if isinstance(payload.get("subagents"), list) else []
     running_subs = [s for s in subagents if isinstance(s, dict) and s.get("status") == "running"]
+    agy_pid = extract_agy_pid(payload)
+    launch_id = extract_launch_id(env)
+    parent_cid = extract_parent_cid(payload)
 
     def merge(prev):
         # Start from the previous doc (read under the meter lock) so handover, lineage,
         # and swarm fields written by `respawn` and the hooks survive every refresh.
         doc = dict(prev)
+        now_ep = round(time.time(), 3)
+        prev_tokens = int(prev.get("estimated_tokens") or 0)
+        compacted = int(prev.get("compacted_count") or 0)
+        eff_tokens = int(tokens)
+        if not has_token_reading and prev_tokens > 0 and eff_tokens == 0:
+            eff_tokens = prev_tokens
+        eff_ratio = round(eff_tokens / float(ceiling), 4) if ceiling > 0 else 0.0
+        eff_mark = mark
+        if (
+            has_token_reading
+            and prev_tokens >= COMPACTION_PREV_FLOOR
+            and 0 < eff_tokens < COMPACTION_DROP_CEILING
+            and not prev.get("successor_cid")
+        ):
+            compacted += 1
+            doc["compacted_count"] = compacted
+            doc["pre_compaction_tokens"] = prev_tokens
+            doc["last_compacted_at_epoch"] = now_ep
+        elif compacted > 0:
+            doc["compacted_count"] = compacted
+        if compacted > 0:
+            eff_mark = "RESPAWN"
+
+        prev_ws = prev.get("workspace") or ""
+        if prev_ws and is_ignored_workspace_path(prev_ws, env):
+            prev_ws = ""
+        cand_ws = workspace if (workspace and not is_ignored_workspace_path(workspace, env)) else ""
+
         doc.update({
             "conversation_id": cid,
             "conversation_title": payload.get("conversation_title") or prev.get("conversation_title", ""),
-            "workspace": workspace,
+            "workspace": cand_ws or prev_ws,
             "model": model_label,
             "agent_state": payload.get("agent_state") or "idle",
             "tool_confirmation_pending": bool(payload.get("tool_confirmation_pending", False)),
             "running_subagents": len(running_subs),
             "task_count": int(payload.get("task_count") or 0),
-            "estimated_tokens": int(tokens),
+            "estimated_tokens": eff_tokens,
             "ceiling_tokens": int(ceiling),
-            "ratio": round(tokens / float(ceiling), 4) if ceiling > 0 else 0.0,
-            "mark": mark,
+            "ratio": eff_ratio,
+            "mark": eff_mark,
             "last_notified_mark": prev.get("last_notified_mark", "OK"),
             "last_notified_band": prev.get("last_notified_band", "steady"),
             "band": band_info.get("band", "steady"),
@@ -261,8 +317,14 @@ def _persist_live_telemetry(cid, payload, workspace, model_label, tokens, ceilin
             "used_5h": band_info.get("used_5h"),
             "used_7d": band_info.get("used_7d"),
             "reset_5h": band_info.get("reset_5h"),
-            "updated_at_epoch": round(time.time(), 3),
+            "updated_at_epoch": now_ep,
         })
+        if agy_pid is not None:
+            doc["agy_pid"] = agy_pid
+        if launch_id:
+            doc["launch_id"] = launch_id
+        if parent_cid:
+            doc["parent_cid"] = parent_cid
         doc.setdefault("started_at_epoch", doc["updated_at_epoch"])
         return doc
 
@@ -274,7 +336,7 @@ def handover_segment(meter, env=None):
 
     `tone` is `"handed"`, `"pending"`, or `"unspawned"`. A completed handover
     renders `HANDED -> agy -r <successor[:8]>`, or `HANDED -> type /exit to switch
-    to <successor[:8]>` under the `agentik harness session` supervisor.
+    to <successor[:8]>` under the `agentik harness agy` / `session` wrapper.
     """
     env = os.environ if env is None else env
     if not isinstance(meter, dict):
@@ -282,7 +344,7 @@ def handover_segment(meter, env=None):
     succ = str(meter.get("successor_cid") or "").strip()
     state = str(meter.get("handover_state") or "none")
     if succ:
-        if env.get("AGENTIK_SUPERVISOR_PID"):
+        if is_interactive_wrapper(env):
             return "HANDED -> type /exit to switch to %s" % succ[:8], "handed"
         return "HANDED -> agy -r %s" % succ[:8], "handed"
     if state == "written_unspawned":
@@ -387,11 +449,12 @@ def _select_claude_account_band(aband, sid):
 
 def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, env, now):
     ceiling = int(ctx_cfg.get("ceiling_tokens", 350000))
-    tokens = _extract_exact_tokens(payload)
-    if tokens is None:
-        tokens = _estimate_transcript_tokens(
-            payload.get("transcript_path") or payload.get("transcriptPath")
-        )
+    exact_tokens = _extract_exact_tokens(payload)
+    tpath = payload.get("transcript_path") or payload.get("transcriptPath")
+    has_token_reading = exact_tokens is not None or bool(
+        tpath and os.path.isfile(tpath) and os.path.getsize(tpath) > 0
+    )
+    tokens = exact_tokens if exact_tokens is not None else _estimate_transcript_tokens(tpath)
     ratio = (tokens / float(ceiling)) if ceiling > 0 else 0.0
     if ratio >= rs_pct:
         mark = "RESPAWN"
@@ -416,11 +479,16 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
     )
     cid = str(payload.get("conversation_id") or payload.get("session_id") or "")
     meter_doc = _persist_live_telemetry(
-        cid, payload, workspace, model_label, tokens, ceiling, mark, band_info, env=env
+        cid, payload, workspace, model_label, tokens, ceiling, mark, band_info,
+        env=env, has_token_reading=has_token_reading,
     )
+    if isinstance(meter_doc, dict):
+        tokens = int(meter_doc.get("estimated_tokens", tokens))
+        ratio = float(meter_doc.get("ratio", ratio))
+        mark = str(meter_doc.get("mark") or mark)
     handover_txt, handover_tone = handover_segment(meter_doc, env=env)
     if cid and env.get("AGENTIK_LAUNCH_ID"):
-        bind_launch(cid, workspace=workspace, env=env)
+        bind_launch(cid, workspace=workspace, env=env, agy_pid=extract_agy_pid(payload))
 
     raw_state = str(payload.get("agent_state") or "idle")
     if payload.get("tool_confirmation_pending"):
@@ -755,8 +823,13 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
 
     resolved_host = detect_statusline_host(payload, explicit_host=host, env=env)
     workspace = _pick_workspace(payload, env=env)
-    repo_label = os.path.basename(workspace.rstrip(os.sep)) or workspace
-    prefs, _ = load_merged_preferences(cwd=workspace, env=env)
+    try:
+        fallback_cwd = os.getcwd()
+    except OSError:
+        fallback_cwd = "."
+    pref_cwd = workspace or fallback_cwd
+    repo_label = os.path.basename(workspace.rstrip(os.sep)) if workspace else "unassigned"
+    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     cp_pct = float(ctx_cfg.get("checkpoint_pct", 0.80))
     rs_pct = float(ctx_cfg.get("respawn_pct", 0.90))
@@ -789,7 +862,7 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
     bar_str = _bar(ratio, width=8)
 
     open_g = _count_open_gates(env=env)
-    open_q = _count_open_questions(workspace)
+    open_q = _count_open_questions(workspace) if workspace else 0
     obs_alert = _observer_alert(env=env, now=now)
 
     if color:

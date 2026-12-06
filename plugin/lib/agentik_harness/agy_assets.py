@@ -102,13 +102,14 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
 
     rules_md = """# Agentik Operating Contract (Antigravity)
 
-- **Alignment before bursty parallelism.** Run at most %d active builder subagent by default (up to %d only across disjoint repos with no live session). Verify each packet with its repo check before starting the next dependent step.
-- **Narrative and owner questions.** Write in concise technical prose: conclusion first, active voice, clickable `file://` links, and zero em-dashes. Pose owner questions in project vocabulary, never AI shorthand or bare internal row identifiers; wrap any code or packet identifier in backticks after stating its plain meaning.
-- **Decisions and scope cutoff.** Treat `DECISIONS.md` (rendered into `CLAUDE.md` and `AGENTS.md`) as the binding ledger and `%s` as the build cutoff: execute S1 to %s work on the active build order (`HANDOFF.md`), and file S4 discoveries in `NICE_TO_HAVE.md` rather than churning on them mid-run.
-- **Autonomous reversible choices.** During unattended runs, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the sitting charter; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked item.
-- **Context ceiling without compaction.** Target a `%s`-token ceiling: prepare handover at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the Stop hook runs one handover turn: update the sitting charter and run `agentik harness respawn --charter <charter.md>`, or with no charter write the out-of-tree handover under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact. Wrap noisy checks in `agentik harness run-bounded -- <cmd>` (4 KB summary, full log on disk).
-- **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand over to a fresh coordinator before the next wave.
-- **Smooth usage-window pacing.** Follow `agentik harness band`: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between packets; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped implementation and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the charter, and arm `schedule` until `reset_time + %ds`.
+- **One Designer/Coordinator per project tree.** Run one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), owning child `/swarm` workers or a Python `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs inside the same project tree on the same 5h quota bucket. Run at most %d active builder subagent by default (up to %d only across disjoint repos with no live session), and verify each task on the test queue (`make check`) before starting the next dependent step.
+- **Thin-Coordinator discipline (`< 3K` tokens per turn).** Keep Coordinator turns under `3,000` tokens: delegate large file reads, multi-file diffs, and test runs (`agentik harness run-bounded -- <cmd>`, 4 KB summary with full log on disk) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words.
+- **Narrative and owner questions.** Write in concise technical prose: conclusion first, active voice, clickable `file://` links, and zero em-dashes. Pose owner questions in project vocabulary, never AI shorthand or bare internal row identifiers; wrap any code or task identifier in backticks after stating its plain meaning.
+- **Decisions, specs, and scope cutoff.** Treat `DECISIONS.md` (rendered into `CLAUDE.md` and `AGENTS.md`) and approved specs as binding, with `%s` as the build cutoff: execute S1 to %s tasks on the active build order (`HANDOFF.md`), and file S4 discoveries in `NICE_TO_HAVE.md` rather than churning on them mid-session.
+- **Autonomous reversible choices.** During unattended sessions, resolve reversible implementation choices autonomously at >= %d%% confidence and log them under `## Decided without asking` or the session handoff; park irreversible or architectural forks in `OPEN-QUESTIONS.md` via `agentik decisions new` and move to the next unblocked task.
+- **Context ceiling and in-tab `RESPAWN`.** Start interactive sessions via `agentik harness session` (configured with `defaults.host` in `~/.config/agentik/config.yaml` or `--host agy|claude`) so the status bar tracks context under the `%s`-token ceiling and `RESPAWN` handoffs re-attach automatically in the same terminal tab on `/exit`. Prepare the handoff at `%s` tokens (`CHECKPOINT`). At `%s` tokens (`RESPAWN`) the `Stop` hook runs one handoff turn: update the session handoff (`history/sittings/<date>-<n>.md`) and run `agentik harness respawn --charter <charter.md>`, or with no tracked handoff write the out-of-tree handoff under `$XDG_STATE_HOME` and run `agentik harness respawn --ephemeral`; never compact.
+- **`/swarm` waves.** Never rotate while workers are live (drain cap `%s` tokens); past `%s` tokens finish, land, and kill the active wave, then hand off to a fresh Coordinator before starting the next wave.
+- **Smooth usage-window pacing.** Follow `agentik harness band` and the status bar: in `paced` (%d%%+ 5h), run 1 serial builder on `%s` with a %ds pause between tasks; in `conserve` (%d%%+ 5h or %d%%+ weekly), pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items; in `reserve` (%d%%+ 5h or %d%%+ weekly), commit clean state, update the session handoff, and arm `schedule` until `reset_time + %ds`.
 - **CLI surfaces and terminal UX.** When designing, scaffolding, or modifying any CLI command, flag, prompt, table, progress region, or refusal message, load the `cli-ux` skill and conform to the Cross-Project CLI Style Guide (`github.com/agentik-dev/cli-base` for Go, `agentik_term` for Python, `unknown` never exiting `0`, `Visible(Screen) == NO_COLOR`, and unprefixed copy-safe `fix` commands).
 """ % (
         int(align.get("max_parallel_workers", 1)),
@@ -162,38 +163,39 @@ description: Enforce the owner's narrative register and project vocabulary (.age
 
     session_skill = """---
 name: session
-description: Manage Agentik sitting charters, context metering under the 350K ceiling, and clean non-compacting respawns via ConversationService.
+description: Manage Agentik session handoffs, status bar context metering under the 350K ceiling, and in-tab RESPAWN reattachment via agentik harness session.
 ---
 
-# Agentik Sitting & Context Management
+# Agentik Session & Context Management
 
-1. **Open with a charter.** Write or update `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) with `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`.
-2. **Check the band and meter.** Run `agentik harness band` at sitting open and before delegating heavy builds.
-3. **Avoid compaction.** When the meter reaches `CHECKPOINT` (280K tokens), finish the current packet cleanly and update `Done-ness`, `Handover`, and `Next act`. At `RESPAWN` (315K tokens) the Stop hook asks for one handover turn; commit the charter by explicit path and invoke:
+1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
+2. **One Designer/Coordinator per project tree.** Keep one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), delegating parallel implementation tasks to child `/swarm` workers or a `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs in the same tree.
+3. **Keep Coordinator turns thin (`< 3K` tokens).** Delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- make check`) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words so Coordinator turns stay below `3,000` tokens.
+4. **Maintain a concise session handoff.** Open structured sessions with `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) covering `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`, and check `agentik harness band` against the active spec and task list (`HANDOFF.md`).
+5. **Rotate cleanly without compaction.** At `CHECKPOINT` (280K tokens), finish the active task cleanly and refresh the session handoff. At `RESPAWN` (315K tokens), the `Stop` hook runs one latched handoff turn: cancel open `schedule` timers, commit any tracked handoff file by explicit path, and run:
    ```sh
    agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
    ```
-   With no charter, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral`. Use `--mode unattended` for loops whose successor should run `Next act` at once. Cancel open `schedule` timers first.
-4. **Bound noisy output.** Run heavy checks as `agentik harness run-bounded -- make check`; read the spilled log by line range only when needed.
-5. **Switch panes after a handover.** Start interactive work with `agentik harness session [agy flags]`: once the successor exists, `/exit` reopens it in the same pane (`--auto-rotate` switches after 30 s idle). In a bare `agy`, paste the `cd <repo> && agy -r <successor>` line the banner shows.
+   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops).
 """
 
     unattended_skill = """---
 name: unattended
-description: Run 12-hour to multi-day unattended Agentik loops with smooth 5-hour and weekly usage-window pacing, conserve-band routine pivots, and zero-token reserve sleep.
+description: Coordinate one project-level Planner or Coordinator per tree with <3K-token turns, /swarm or run_workflow tasks, 5h/weekly pacing, and reserve sleep.
 ---
 
 # Agentik Unattended Orchestration
 
-Use this skill when the owner sets you loose for an unattended multi-hour or multi-day sitting:
+Use this skill when running a multi-hour or multi-day unattended session:
 
-1. **Preflight.** Run `agentik harness band --refresh` and read `HANDOFF.md`, `OPEN-QUESTIONS.md`, and `NICE_TO_HAVE.md`.
-2. **Serial packet loop (`run_workflow`).** Execute independent or staged packets one at a time via `skills/unattended/scripts/orchestrate.py` using `run_workflow` (read the `run-workflow` skill first), passing `model=band.build_model` (`flash` in `steady`, `flash_lite` in `paced`/`conserve`).
-3. **Pacing transitions:**
-   - `steady`: execute S1-S3 `HANDOFF.md` packets serially; run adversarial diff review on `pro`.
-   - `paced`: keep 1 serial worker on `flash_lite` and respect the 90s inter-packet cooldown.
-   - `conserve`: pause new frontier design forks; pivot to well-scoped implementation packets and `NICE_TO_HAVE.md` cleanup items.
-   - `reserve`: launch zero subagents; commit clean state by explicit path, update the sitting charter, call Antigravity's `schedule(DurationSeconds=<sleep_seconds>, Prompt="Quota window reset: run agentik harness band --refresh and resume Next act")`, and end your turn so zero tokens are spent until reset.
+1. **One Coordinator per project tree.** Run one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree). Drive parallel or staged tasks through child `/swarm` workers or `skills/unattended/scripts/orchestrate.py` via `run_workflow` rather than opening competing uncoordinated peer build tabs inside the same project tree burning the same 5h quota bucket.
+2. **Thin-Coordinator loop (`< 3K` tokens per turn).** Keep every Coordinator turn under `3,000` tokens: delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- <cmd>`) to workers or subagents, poll `/swarm` boards strictly via `since=<last_seen_seq>`, and require worker hand-backs under `250` words.
+3. **Preflight and task selection.** Run `agentik harness band --refresh` and inspect the status bar, active spec, `HANDOFF.md`, `OPEN-QUESTIONS.md`, and `NICE_TO_HAVE.md` before dispatching tasks (`model=band.build_model`: `flash` in `steady`, `flash_lite` in `paced` or `conserve`).
+4. **Pacing transitions:**
+   - `steady`: execute S1-S3 `HANDOFF.md` tasks (`pro` spec/review, `flash` builds) and verify each task on the test queue before landing.
+   - `paced`: run 1 serial worker on `flash_lite` with a 90 s cooldown between completed tasks.
+   - `conserve`: pause new frontier spec forks; pivot to routine well-scoped tasks and `NICE_TO_HAVE.md` items.
+   - `reserve`: launch zero subagents; commit clean state by explicit path, update the session handoff, call `schedule(DurationSeconds=<sleep_seconds>, Prompt="Quota window reset: run agentik harness band --refresh and resume Next act")`, and end your turn so zero tokens are spent until reset.
 """
 
     cli_ux_skill = """---

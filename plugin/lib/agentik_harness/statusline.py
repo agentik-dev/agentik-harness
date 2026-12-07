@@ -11,6 +11,8 @@ import re
 import sys
 import time
 
+from agentik_term import term
+
 from .band import (
     COMPACTION_DROP_CEILING,
     COMPACTION_PREV_FLOOR,
@@ -41,14 +43,6 @@ from .yaml_lite import (
 )
 
 __all__ = ["cmd_statusline", "detect_statusline_host", "render_statusline"]
-
-RESET = "\033[0m"
-BOLD = "\033[1m"
-DIM = "\033[2m"
-GREEN = "\033[32m"
-YELLOW = "\033[33m"
-RED = "\033[31m"
-CYAN = "\033[36m"
 
 _DATE_SUFFIX_RE = re.compile(r"-20\d{6}\Z")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -606,13 +600,13 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
 
     raw_state = str(payload.get("agent_state") or "idle")
     if payload.get("tool_confirmation_pending"):
-        state_lbl, state_col = "APPROVE?", YELLOW
+        state_lbl, state_tok = "APPROVE?", term.TokenWarn
     elif raw_state in ("working", "tool_use", "reviewing", "initializing"):
-        state_lbl, state_col = "BUSY", CYAN
+        state_lbl, state_tok = "BUSY", term.TokenAccent
     elif raw_state == "error":
-        state_lbl, state_col = "ERROR", RED
+        state_lbl, state_tok = "ERROR", term.TokenBroken
     else:
-        state_lbl, state_col = "READY", GREEN
+        state_lbl, state_tok = "READY", term.TokenOK
 
     bname = band_info["band"]
     buckets = band_info.get("buckets") or {}
@@ -645,7 +639,7 @@ def _build_agy_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, width, 
 
     return {
         "state_lbl": state_lbl,
-        "state_col": state_col,
+        "state_tok": state_tok,
         "model_label": model_label,
         "tokens": tokens,
         "ceiling": ceiling,
@@ -708,15 +702,15 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
 
     raw_state = str(payload.get("agent_state") or "")
     if is_limited:
-        state_lbl, state_col = "LIMITED", RED
+        state_lbl, state_tok = "LIMITED", term.TokenBroken
     elif payload.get("tool_confirmation_pending"):
-        state_lbl, state_col = "APPROVE?", YELLOW
+        state_lbl, state_tok = "APPROVE?", term.TokenWarn
     elif raw_state in ("working", "tool_use", "reviewing", "initializing"):
-        state_lbl, state_col = "BUSY", CYAN
+        state_lbl, state_tok = "BUSY", term.TokenAccent
     elif raw_state == "error":
-        state_lbl, state_col = "ERROR", RED
+        state_lbl, state_tok = "ERROR", term.TokenBroken
     else:
-        state_lbl, state_col = "READY", GREEN
+        state_lbl, state_tok = "READY", term.TokenOK
 
     model_obj = payload.get("model") if isinstance(payload.get("model"), dict) else {}
     model_id = str(model_obj.get("id") or "")
@@ -790,7 +784,7 @@ def _build_claude_state(payload, prefs, ctx_cfg, cp_pct, rs_pct, env, now):
 
     return {
         "state_lbl": state_lbl,
-        "state_col": state_col,
+        "state_tok": state_tok,
         "model_label": model_label,
         "tokens": tokens,
         "ceiling": ceiling,
@@ -837,17 +831,17 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "")
     raw_state = str(payload.get("agent_state") or "")
     if payload.get("tool_confirmation_pending"):
-        state_lbl, state_col = "APPROVE?", YELLOW
+        state_lbl, state_tok = "APPROVE?", term.TokenWarn
     elif raw_state in ("working", "tool_use", "reviewing", "initializing") or ev in (
         "UserPromptSubmit",
         "PreToolUse",
         "PostToolUse",
     ):
-        state_lbl, state_col = "BUSY", CYAN
+        state_lbl, state_tok = "BUSY", term.TokenAccent
     elif raw_state == "error" or payload.get("error"):
-        state_lbl, state_col = "ERROR", RED
+        state_lbl, state_tok = "ERROR", term.TokenBroken
     else:
-        state_lbl, state_col = "READY", GREEN
+        state_lbl, state_tok = "READY", term.TokenOK
 
     auggie_cfg = ((prefs.get("models") or {}).get("auggie")) or {}
     default_model = str(auggie_cfg.get("default") or auggie_cfg.get("workhorse") or "Auggie")
@@ -921,7 +915,7 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
 
     return {
         "state_lbl": state_lbl,
-        "state_col": state_col,
+        "state_tok": state_tok,
         "model_label": model_label,
         "tokens": tokens,
         "ceiling": ceiling,
@@ -933,13 +927,23 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
     }
 
 
-def render_statusline(payload, color=True, host="auto", env=None, now=None):
+def render_statusline(payload, color=True, host="auto", env=None, now=None,
+                      plain=False, ascii_mode=False, force_color=False):
     """Render the unified single-line status bar across Antigravity, Claude Code, and Auggie."""
     env = os.environ if env is None else env
     now = time.time() if now is None else float(now)
     payload = payload if isinstance(payload, dict) else {}
-    if env.get("NO_COLOR"):
-        color = False
+    mode = term.choose_mode(
+        plain=bool(plain),
+        no_color=(not color) or (bool(env.get("NO_COLOR")) and not force_color),
+        force_color=(bool(force_color) and not plain) or (
+            bool(color) and not plain and not env.get("NO_COLOR") and env.get("TERM") != "dumb"
+        ),
+        ascii_mode=bool(ascii_mode),
+        stdout_tty=False,
+        stdin_tty=False,
+        env=env,
+    )
 
     resolved_host = detect_statusline_host(payload, explicit_host=host, env=env)
     workspace = _pick_workspace(payload, env=env)
@@ -968,13 +972,19 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
     mark = st["mark"]
     bname = st["bname"]
     state_lbl = st["state_lbl"]
-    state_col = st["state_col"]
+    state_tok = st["state_tok"]
     model_label = st["model_label"]
     quota_txt = st["quota_txt"]
     helpers_txt = st["helpers_txt"]
 
-    mark_col = RED if mark == "RESPAWN" else (YELLOW if mark == "CHECKPOINT" else GREEN)
-    band_col = RED if bname == "reserve" else (YELLOW if bname in ("conserve", "paced") else GREEN)
+    mark_tok = (
+        term.TokenBroken if mark == "RESPAWN"
+        else (term.TokenWarn if mark == "CHECKPOINT" else term.TokenOK)
+    )
+    band_tok = (
+        term.TokenBroken if bname == "reserve"
+        else (term.TokenWarn if bname in ("conserve", "paced") else term.TokenOK)
+    )
 
     ctx_k = int(round(tokens / 1000.0))
     ceil_k = int(round(ceiling / 1000.0))
@@ -985,57 +995,52 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
     open_q = _count_open_questions(workspace) if workspace else 0
     obs_alert = _observer_alert(env=env, now=now)
 
-    if color:
-        parts = [
-            "%sAgentik%s" % (BOLD, RESET),
-            "%s%s%s" % (CYAN, repo_label, RESET),
-            "%s%s%s" % (state_col, state_lbl, RESET),
-            model_label,
-            "ctx %s%s %dk/%dk (%d%% %s)%s" % (mark_col, bar_str, ctx_k, ceil_k, pct_i, mark, RESET),
-            "band %s%s%s" % (band_col, quota_txt, RESET),
-        ]
-    else:
-        parts = [
-            "Agentik",
-            repo_label,
-            state_lbl,
-            model_label,
-            "ctx %s %dk/%dk (%d%% %s)" % (bar_str, ctx_k, ceil_k, pct_i, mark),
-            "band %s" % quota_txt,
-        ]
+    ctx_body = "%s %dk/%dk (%d%% %s)" % (bar_str, ctx_k, ceil_k, pct_i, mark)
+    parts = [
+        term.paint_token("Agentik", term.TokenTitle, mode),
+        term.paint_token(repo_label, term.TokenAccent, mode),
+        term.paint_token(state_lbl, state_tok, mode),
+        model_label,
+        "ctx %s" % term.paint_token(ctx_body, mark_tok, mode),
+        "band %s" % term.paint_token(quota_txt, band_tok, mode),
+    ]
 
     handover_txt = st.get("handover_txt")
     if handover_txt:
         tone = st.get("handover_tone")
-        hcol = CYAN if tone == "handed" else (RED if tone == "unspawned" else YELLOW)
+        htok = (
+            term.TokenAccent if tone == "handed"
+            else (term.TokenBroken if tone == "unspawned" else term.TokenWarn)
+        )
         # Right after ctx so narrow terminals keep it when the model name drops.
-        parts.insert(5, ("%s%s%s%s" % (BOLD, hcol, handover_txt, RESET)) if color else handover_txt)
-    ascii_mode = _is_ascii_terminal(env)
+        bold_prefix = term.BOLD if mode.color else ""
+        parts.insert(5, bold_prefix + term.paint_token(handover_txt, htok, mode))
+    use_ascii = mode.ascii
     tight = 0 < width < 120
     if helpers_txt:
         if tight:
             h_val = helpers_txt.split(" ", 1)[1] if " " in helpers_txt else helpers_txt
-            parts.append(("h%s" if ascii_mode else "\u29d6%s") % h_val)
+            parts.append(("h%s" if use_ascii else "\u29d6%s") % h_val)
         else:
             parts.append(helpers_txt)
     if open_g:
         if tight:
-            parts.append(("g%d" if ascii_mode else "\u2699%d") % open_g)
+            parts.append(("g%d" if use_ascii else "\u2699%d") % open_g)
         else:
             parts.append("gate %d open" % open_g)
     if open_q:
         if tight:
-            parts.append(("q%d" if ascii_mode else "\u2696%d") % open_q)
+            parts.append(("q%d" if use_ascii else "\u2696%d") % open_q)
         else:
             parts.append("decisions %d open" % open_q)
     if obs_alert:
-        parts.append(("%sobs %s%s" % (YELLOW, obs_alert, RESET)) if color else ("obs %s" % obs_alert))
+        parts.append(term.paint_token("obs %s" % obs_alert, term.TokenWarn, mode))
 
     if 0 < width < 110 and len(parts) > 5:
         # Drop model name first on narrow terminals so ctx + quota always fit on one line.
         parts.pop(3)
 
-    sep = (" %s·%s " % (DIM, RESET)) if color else " · "
+    sep = " %s " % term.paint_token("\u00b7", term.TokenMuted, mode)
     return sep.join(parts)
 
 
@@ -1048,6 +1053,21 @@ def cmd_statusline(args, out, err):
         payload = json.loads(raw) if raw.strip() else {}
     except ValueError:
         payload = {}
-    line = render_statusline(payload, color=(not args.no_color), host=host, env=env)
+    gflags = getattr(args, "_global_flags", None)
+    if not isinstance(gflags, dict):
+        gflags = {}
+    plain = bool(getattr(args, "plain", gflags.get("plain", False)))
+    no_color = bool(getattr(args, "no_color", False)) or bool(gflags.get("no_color", False)) or plain
+    force_color = (bool(getattr(args, "color", False)) or bool(gflags.get("force_color", False))) and not plain
+    ascii_mode = bool(getattr(args, "ascii", gflags.get("ascii_mode", False)))
+    line = render_statusline(
+        payload,
+        color=(not no_color),
+        host=host,
+        env=env,
+        plain=plain,
+        ascii_mode=ascii_mode,
+        force_color=force_color,
+    )
     out.write(line + "\n")
     return 0

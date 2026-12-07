@@ -50,8 +50,17 @@ VERBS = ("help", "version", "setup", "update", "remove", "config", "describe", "
 KEPT = ("rows", "guard")  # words kept for one tool's claim, named in kept.json beside the package (row ak9c R2)
 WRITES = ("setup", "update", "remove", "install-cli", "issue", "issues", "init", "send")
 HOST_VERBS = ("setup", "update", "remove", "doctor")
-FLAGS = (("--json", None, "json"), ("--quiet", "-q", "quiet"), ("--no-color", None, "no_color"),
-         ("--help", "-h", "help"))
+FLAGS = (
+    ("--json", None, "json"),
+    ("--quiet", "-q", "quiet"),
+    ("--plain", None, "plain"),
+    ("--color", None, "force_color"),
+    ("--no-color", None, "no_color"),
+    ("--ascii", None, "ascii_mode"),
+    ("--accessible", None, "accessible"),
+    ("--no-input", None, "no_input"),
+    ("--help", "-h", "help"),
+)
 WRITE_FLAGS = (("--dry-run", None, "dry_run"), ("--yes", "-y", "yes"))
 # config's --all, a key of its own as remove's (row sc6-config): help glosses it, doctor's stays
 CONFIG_FLAGS = (("--changed", None, "changed"), ("--user-files", None, "user_files"),
@@ -102,7 +111,17 @@ HOOKS = ("--ps", "--now")  # the test hooks of VALUE_FLAGS: never offered at a T
 ALL_FLAGS = {f: key for long, short, key in FLAGS + WRITE_FLAGS + CONFIG_FLAGS + STATUS_FLAGS + DOCTOR_FLAGS
              + ISSUE_FLAGS + INSTALL_FLAGS + PICK_FLAGS
              for f in (long, short) if f}
-SWITCHES = ("--json", "--quiet", "-q", "--no-color")
+SWITCHES = (
+    "--json", "--quiet", "-q", "--no-color",
+    "--plain", "--color", "--ascii", "--accessible", "--no-input",
+)
+HELP_GROUPS = {
+    "manage": ("setup", "update", "remove", "install-cli"),
+    "inspect": ("doctor", "status", "config", "inbox"),
+    "reports": ("issue", "issues", "scrub", "send"),
+    "workspace": ("init", "records", "describe", "completion"),
+}
+HELP_TOPICS = frozenset(HELP_GROUPS) | frozenset({"flags", "all"})
 SKIPS = ("--yes", "-y", "--pick", "--say")  # answers a question for the person, or waits for one: never offered (sc4 review 1, sc15)
 NEVER_MENDED = WRITES  # a word that is no verb is never mended into one of these
 NEAR = config.NEAR
@@ -218,7 +237,12 @@ def _parse(argv):
         elif arg == "--version":
             opts["version"] = True
         elif arg in ALL_FLAGS:
-            opts[ALL_FLAGS[arg]] = True
+            key = ALL_FLAGS[arg]
+            opts[key] = True
+            if arg == "--color":
+                opts["no_color"] = False
+            elif arg == "--no-color":
+                opts["force_color"] = False
         elif bad is None:
             bad, bad_at = arg, i
     if words[:2] == ["inbox", "answer"]:
@@ -261,7 +285,7 @@ def _takes(verb, o, nouns):
     if o.get("host") is not None and o["host"] not in plan.HOST_CHOICES:
         return False
     if verb == "help":
-        return len(nouns) <= 1 and all(n in VERBS for n in nouns)
+        return len(nouns) <= 1 and all(n in VERBS or n in HELP_TOPICS for n in nouns)
     if verb in ("version", "doctor"):
         return not nouns
     if verb in ("records", "scrub"):
@@ -309,7 +333,7 @@ def refused(line):
     """True where the suite refuses `line`, the words after its name, before it reads a file:
     the parse, the verb, `_dispatch`'s flags and the verb's own words (sc4 review 1)."""
     opts, words, bad = _parse(line)[:3]
-    if bad is not None:
+    if bad is not None or (opts.get("plain") and opts.get("json")):
         return True
     verb = words[0] if words else "version" if opts["version"] and not opts["help"] else "help"
     if verb not in VERBS or _flag_fault(opts, words, verb):
@@ -332,8 +356,18 @@ class Command:
         except OSError:
             self.cwd = "/"
         self.version = agentik_install.version(self.lib)
-        self.t = term.Term(no_color=self.opts["no_color"], quiet=self.opts["quiet"] or self.opts["json"],
-                           env=env, out=out, err=err)
+        self.t = term.Term(
+            no_color=self.opts["no_color"],
+            quiet=self.opts["quiet"] or self.opts["json"],
+            env=env,
+            out=out,
+            err=err,
+            plain=self.opts["plain"],
+            force_color=self.opts["force_color"],
+            ascii_mode=self.opts["ascii_mode"],
+            accessible=self.opts["accessible"],
+            accessible_env="AGENTIK_ACCESSIBLE",
+        )
         self.verb = None
         self.bare = False  # no word and no --help: the first screen (row sc5 R1)
 
@@ -442,6 +476,10 @@ class Command:
         nouns = words[1:]
         if self.bad is not None:
             self._bad_flag(self.bad)
+        if o["plain"] and o["json"]:
+            target = self.verb if self.verb and self.verb != "help" else None
+            raise Refusal("two_surfaces", "err.surface.both",
+                          self.say("help", *([target] if target else [])))
         fault = _flag_fault(o, words, self.verb)
         if fault:
             self._bad_flag(fault)
@@ -555,7 +593,18 @@ class Command:
             self.t.json({"schema": SCHEMA % (self.verb or "usage"), "ok": False,
                          "error": dict(error, page=page) if page else error})
         else:
-            self.t.error(u.mid, next_=u.remedy if u.paste else None, whole=whole, **u.values)
+            message = self.t.text(u.mid, **u.values)
+            fix_cmd = u.remedy if (u.paste and u.remedy) else ""
+            rows = [("note", whole)] if whole else ()
+            self.t.refusal_card(
+                label=self.verb or "agentik",
+                state="refused" if u.status == 2 else "failed",
+                why=message,
+                rows=rows,
+                fix=fix_cmd,
+                next_command=bool(fix_cmd),
+                err=True,
+            )
         return u.status
 
     def _no_nouns(self, nouns, one=False):
@@ -606,14 +655,21 @@ class Command:
                         self.t.text("flag." + key)], None) for long, short, key in flags]
 
     def do_help(self, nouns):
-        """Bare, the first screen (R2); `help`, `-h`, `--help`, the full list (R4); --json, the
-        pin's object and `tools` for both (R6)."""
+        """Bare, the first screen (R2); `help`, `-h`, `--help`, the Level-1 index (R4); --json,
+        the pin's object and `tools` for both (R6)."""
         if len(nouns) > 1:
             self._no_nouns(nouns[1:], one=True)
         if nouns:
-            if nouns[0] not in VERBS:
-                self._not_a_verb(nouns[0], self.at[1], asked_help=True)
-            return self.help_verb(nouns[0])
+            topic = nouns[0]
+            if topic == "flags":
+                return self.help_flags()
+            if topic == "all":
+                return self.full_list(all_verbs=True)
+            if topic in HELP_GROUPS:
+                return self.help_group(topic)
+            if topic not in VERBS:
+                self._not_a_verb(topic, self.at[1], asked_help=True)
+            return self.help_verb(topic)
         if self.opts["json"]:
             found = self._on_path()
             self.t.json({"schema": SCHEMA % "help", "ok": True, "tool": self.tool,
@@ -670,24 +726,62 @@ class Command:
         t.table(rows + [(None, [term.name(TOOL_ROW), tool], None)])
         return self._close_help()
 
-    def full_list(self):
-        """R4: the title, the usage's two lines, the verbs, the tools and the flags; no path."""
+    def help_flags(self):
         t, slots = self.t, self.slots()
-        t.wrapped("help.title", **slots, version=self.version)
-        t.line("help.usage", **slots)
-        if prog.form(self.env, self.tool)[0] != "typed":  # the door runs a tool by its name
-            run = self.say() + " " + TOOL_ROW
-        else:  # the suite by its own name runs none: the tool's own command
-            run = "agentik-" + TOOL_ROW
-        under = " " * t.messages["help.usage"].index("{prog}")
-        t.line("help.usage.tool", run=under + run)
-        t.blank()
-        t.line("help.verbs", style="name")
-        rows = [(None, [term.name(v), t.text(ROWS[v])], None) for v in FIRST]
-        rows.append((None, [term.name("help"), t.text("help.row.help.all")], None))
-        more = [v for v in VERBS if v not in FIRST + ("help",)]
-        rows.append((None, [term.name(t.text("help.more")), "  ".join(more)], None))
-        t.table(rows)
+        lines = ["%s: global flags and exit codes" % slots["tool"], "", "global:"]
+        for long, short, key in FLAGS:
+            lbl = ", ".join(f for f in (short, long) if f)
+            lines.append("  %-18s %s" % (lbl, t.text("flag." + key)))
+        lines.extend([
+            "",
+            "exit codes:",
+            "  0  all checks passed or warnings only",
+            "  1  at least one check or step failed",
+            "  2  invalid usage, unknown verb, or refused precondition",
+            "  3  unknown probe or target tool not installed",
+        ])
+        t.help_page(lines, version=self.version, tool_name=slots["tool"])
+        return 0
+
+    def help_group(self, group):
+        t, slots = self.t, self.slots()
+        lines = ["%s: %s commands" % (slots["tool"], group), "", "%s:" % group]
+        for v in HELP_GROUPS[group]:
+            lines.append("  %-16s %s" % (v, t.text("verb." + v.replace("-", "_"))))
+        t.help_page(lines, version=self.version, tool_name=slots["tool"])
+        return 0
+
+    def full_list(self, all_verbs=False):
+        """Level-1 help index via `help_index`, or full list with `help all`."""
+        t, slots = self.t, self.slots()
+        if not all_verbs:
+            t.help_index(
+                name=slots["tool"],
+                tagline="one command for the agentik tools",
+                version=self.version,
+                start_walk=[
+                    ("1. ", self.say("setup"), t.text("help.row.setup")),
+                    ("2. ", self.say("doctor"), t.text("help.row.doctor")),
+                    ("3. ", self.say("status"), t.text("help.row.status")),
+                ],
+                groups=[(g, ", ".join(vs)) for g, vs in HELP_GROUPS.items()],
+                command_usage=(self.say("<verb>", "--help"), "usage and examples for one verb"),
+                pointers=[
+                    (self.say("help", "flags"), "global flags and exit codes"),
+                    (self.say("help", "all"), "every verb and installed tool"),
+                ],
+            )
+        else:
+            lines = [
+                "%s: one command for the agentik tools" % slots["tool"],
+                "",
+                t.text("help.usage", **slots),
+                "",
+                "verbs:",
+            ]
+            for v in VERBS:
+                lines.append("  %-16s %s" % (v, t.text("verb." + v.replace("-", "_"))))
+            t.help_page(lines, version=self.version, tool_name=slots["tool"])
         t.blank()
         t.line("help.tools", style="name")
         found = self._tools(survey=True)
@@ -696,9 +790,7 @@ class Command:
                              x["summary"] or ("" if x["command"] else t.text("help.tool.bare"))], None)
                      for x in found])
         else:
-            t.table([(None, [t.text("help.tools.none")], None)])
-        t.blank()
-        t.table([(None, [term.name(t.text("help.flags")), self._flag_words(FLAGS)], None)], indent=0)
+            t.empty_section("tools")
         return self._close_help()
 
     @staticmethod
@@ -739,24 +831,34 @@ class Command:
                          "usage": self.t.text("usage." + verb.replace("-", "_"), **self.slots()),
                          "flags": [f[0] for f in flags]})
             return 0
-        t = self.t
-        t.line("usage." + verb.replace("-", "_"), **self.slots())
-        if verb == "inbox":  # the answer's form, a usage of its own (row in5b-inbox-answer R11)
-            t.line("usage.inbox_answer", **self.slots())
-        t.wrapped("verb." + verb.replace("-", "_"))  # at the window's width (sc17 R2)
-        t.blank()
+        t, slots = self.t, self.slots()
+        lines = [
+            t.text("usage." + verb.replace("-", "_"), **slots),
+        ]
+        if verb == "inbox":
+            lines.append(t.text("usage.inbox_answer", **slots))
+        lines.extend(["", t.text("verb." + verb.replace("-", "_"))])
         examples = self._examples(verb)
         if examples:
-            self._show_examples(examples)
-            t.blank()
-        t.line("help.flags", style="name")
+            lines.extend(["", "examples:"])
+            wide = max(term.columns(term.clean(c)) for c, _ in examples)
+            for cmd_s, gloss in examples:
+                lines.append("  %-*s  %s" % (wide, term.clean(cmd_s), gloss))
+        lines.extend(["", "flags:"])
         shared = tuple(f for f in FLAGS if f[0] != "--help")
-        plain = [(None, [term.name("AGENTIK_PLAIN=1"), t.text("help.plain")], None)] if verb == "setup" else []
         own = VERB_FLAGS.get(verb, ()) + (ANSWER_FLAGS if verb == "inbox" else ())
         val_rows = [(flag, None, key) for flag, (key, owner) in VALUE_FLAGS.items()
                     if (verb in owner if isinstance(owner, tuple) else owner == verb) and flag not in HOOKS]
-        t.table(self._flag_rows(own + tuple(val_rows)) + plain
-                + [(None, [term.name(t.text("help.also")), self._flag_words(shared)], None)])
+        flag_items = []
+        for long, short, key in own + tuple(val_rows):
+            flag_items.append((", ".join(f for f in (short, long) if f), t.text("flag." + key)))
+        if verb == "setup":
+            flag_items.append(("AGENTIK_PLAIN=1", t.text("help.plain")))
+        flag_items.append((t.text("help.also"), self._flag_words(shared)))
+        fwide = max(term.columns(f) for f, _ in flag_items)
+        for fname, fdesc in flag_items:
+            lines.append("  %-*s  %s" % (fwide, fname, fdesc))
+        t.help_page(lines, version=self.version, tool_name=slots["tool"])
         return 0
 
     # ---- version --------------------------------------------------------------------------

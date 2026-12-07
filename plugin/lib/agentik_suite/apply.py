@@ -126,39 +126,16 @@ def _interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
-SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"  # the live line's frames: no message (row sc9-setup-live R8)
-CUT = "…"
 TICK = 0.125  # the least time between two draws of the live line: at most eight a second (R1)
-CLEAR, HIDE, SHOW = "\r\x1b[2K", "\x1b[?25l", "\x1b[?25h"
 NEWEST = 4096  # the bytes of output read back for its newest line
 
 
 def drawn(cmd):
-    """Whether setup draws a live line (row sc9-setup-live R4): stderr a terminal whose TERM is
-    set and not dumb (pick's rule), no -q, no --json, no CI, as pick draws no list there (row
-    sc16-setup-undo R5.4), and a stream that encodes the frames."""
+    """Whether setup/update draws a live redrawing region (`Screen` with `redraw` active)."""
     t = cmd.t
-    stream = t.err
-    if not stream.tty or t.quiet or cmd.opts.get("json") or stream.env.get("CI"):
+    if t.quiet or cmd.opts.get("json"):
         return False
-    if stream.env.get("TERM", "dumb") in ("", "dumb"):
-        return False
-    try:
-        (SPIN + CUT).encode(stream.encoding)
-    except (LookupError, UnicodeEncodeError):
-        return False
-    return True
-
-
-def _room(stream):
-    """The columns a live line may take: the window's, read at each draw, the smaller of the
-    stream's width and the terminal's own size, less one, so no line reaches the last column."""
-    width = stream.width()
-    try:
-        real = os.get_terminal_size(stream.raw.fileno()).columns
-    except (AttributeError, ValueError, OSError):
-        real = 0
-    return (real if 0 < real < width else width) - 1
+    return t.err.mode.surface == term.SURFACE_SCREEN and t.err.mode.redraw
 
 
 def newest(chunks):
@@ -168,85 +145,46 @@ def newest(chunks):
     return lines[-1] if lines else ""
 
 
-def live_text(stream, room, frame, n, label, command, seconds, last):
-    """One live line in `room` columns (row sc9-setup-live R1, R2): the frame, the step and its
-    label in the ended row's columns, the command, the seconds, the newest output line, dim. Where
-    the room is short the output gives way first, then the command is cut, then the label; the
-    seconds stay (row sc16-setup-undo R5.1)."""
-    head = "  %s %s %s  " % (frame, n, term.clean(label).ljust(LABEL))
-    command = term.clean(command)
-    space = room - term.columns(head) - 2 - term.columns(seconds)
-    if space < 2:  # a window too narrow for any command: the label cut, then the seconds
-        keep = room - 2 - term.columns(seconds)
-        if keep < term.columns("  %s %s " % (frame, n)) + 1:  # not even the step: the line cut
-            return term._cut_to(head + seconds, room)
-        return term._cut_to(head.rstrip(" "), keep) + "  " + seconds
-    line = head + term._cut_to(command, space) + "  " + seconds
-    spare = room - term.columns(line) - 2
-    if last and spare >= 2:
-        line += "  " + stream.paint(term._cut_to(last, spare), "2")
-    return line
-
-
 class Live:
-    """setup's live line for one command, drawn through the term stream's put without waiting,
-    so a stopped screen holds up neither the wall nor an interrupt (design/23 4a.5)."""
+    """setup/update live region backed by `term.LiveRegion` (DEC Mode 2026 + signal cursor restore)."""
 
     def __init__(self, cmd, row):
         self.t, self.row = cmd.t, row
-        self.label = cmd.t.text("setup.step.%d" % row["n"])
-        self.at, self.frame, self.left, self.shown = None, 0, b"", False
-        self.saved = {}
+        step_n = row.get("n")
+        self.label = (
+            cmd.t.text("setup.step.%d" % step_n)
+            if step_n in (1, 2, 3, 4, 5, 6, 7)
+            else str(row.get("id") or "step")
+        )
+        self.at = None
+        self.region = term.LiveRegion(
+            stream=cmd.t.err,
+            mode=cmd.t.err.mode,
+            cursor=True,
+            install_signals=True,
+        )
 
     def hold(self):
-        """Ctrl-Z and fg while the command runs (row sc16-setup-undo R5.2), as pick holds them
-        (design/23 4a.5): on SIGTSTP the line cleared and the cursor shown, then the stop; on
-        SIGCONT the next pass draws at once. The terminal's modes are never changed here."""
-        try:
-            for sig, fn in ((signal.SIGTSTP, self._stop), (signal.SIGCONT, self._cont)):
-                self.saved[sig] = signal.signal(sig, fn)
-        except ValueError:  # not the main thread: the default handlers stay
-            pass
+        self.region._ensure_signals()
 
     def release(self):
-        for sig, fn in self.saved.items():
-            signal.signal(sig, fn if fn is not None else signal.SIG_DFL)
-        self.saved = {}
-
-    def _stop(self, signum, frame):
-        self.close()
-        signal.signal(signal.SIGTSTP, signal.SIG_DFL)
-        os.kill(os.getpid(), signal.SIGTSTP)  # stopped here until SIGCONT
-        signal.signal(signal.SIGTSTP, self._stop)
-        self.at = None
-
-    def _cont(self, signum, frame):
-        self.at = None
+        self.region._uninstall_signals()
 
     def draw(self, elapsed, chunks):
         now = time.monotonic()
         if self.at is not None and now - self.at < TICK:
             return
-        stream = self.t.err
-        if self.left:  # the frame in flight goes first; a newer one waits for it
-            self.left = stream.put(self.left, wait=False)
-            if self.left:
-                return
         self.at = now
-        text = live_text(stream, _room(stream), SPIN[self.frame % len(SPIN)], self.row["n"],
-                         self.label, self.row["command"],
-                         self.t.text("setup.took", seconds=int(elapsed)), newest(chunks))
-        self.left = stream.put(("" if self.shown else HIDE) + CLEAR + text, wait=False)
-        self.shown, self.frame = True, self.frame + 1
+        last = newest(chunks)
+        cmd_txt = term.clean(self.row.get("command") or "")
+        detail = ("%s  %s" % (cmd_txt, last)) if last else cmd_txt
+        sec_txt = self.t.text("setup.took", seconds=int(elapsed))
+        n_str = str(self.row.get("n") or "").strip()
+        lbl = ("%s %s" % (n_str, self.label)).strip()
+        self.region.update(lbl, state="active", detail=detail, elapsed=sec_txt)
 
     def close(self):
-        """The line cleared and the cursor shown, before the ended row; a second call does
-        nothing. A frame still in flight is dropped: the clear starts at the line's column 0."""
-        if not self.shown:
-            return
-        self.shown, self.left = False, b""
-        self.t.err.put(CLEAR + SHOW)
-        self.t.err.flush()
+        self.region.clear()
 
 
 def _read(p, fd, wall, live):
@@ -406,6 +344,8 @@ def journal_path(env, home):
 
 
 def _terminal(cmd):
+    if cmd.opts.get("no_input"):
+        return False
     try:
         stdin = sys.stdin is not None and sys.stdin.isatty()
     except (AttributeError, ValueError, OSError):
@@ -760,7 +700,7 @@ def pick_names(cmd, nouns):
     names = list(dict.fromkeys(default + sorted(n for n in notes if n not in default)
                                + [n for n in given if n not in notes and n not in default]))
     own = set(tools._own(env))
-    options = [{"value": n, "label": n, "note": "; ".join(
+    options = [{"value": n, "label": n, "note": ", ".join(
         x for x in (t.text("setup.pick.installed") if n in own else "", notes.get(n, "")) if x)}
         for n in names]
 
@@ -956,10 +896,23 @@ def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
             t.blank()
         _tail(t, rows)
     if journal_error:
-        t.error("err.setup.journal", path=plan.shown(journal_path(cmd.env, home), home), why=journal_error)
+        t.refusal_card(
+            label="journal",
+            state="warn",
+            why=t.text("err.setup.journal", path=plan.shown(journal_path(cmd.env, home), home),
+                       why=journal_error),
+            err=True,
+        )
     if failure:
         t.flush()
-        t.error(closing[0], cmd.say("setup"), **closing[1])
+        t.refusal_card(
+            label="setup",
+            state="failed",
+            why=t.text(closing[0], **closing[1]),
+            fix=cmd.say("setup"),
+            next_command=True,
+            err=True,
+        )
         return code
     if page_close(steps):  # fh13 R7: a note, since its line is no command
         _note(t, *page_close(steps)[:1], **page_close(steps)[1])

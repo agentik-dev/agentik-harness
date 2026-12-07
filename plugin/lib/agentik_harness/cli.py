@@ -2,7 +2,11 @@
 
 import argparse
 import contextlib
+import io
+import os
 import sys
+
+from agentik_term import term
 
 from . import VERSION
 from .band import cmd_band
@@ -15,6 +19,7 @@ from .run_bounded import cmd_run_bounded
 from .session_loop import cmd_session
 from .statusline import cmd_statusline
 from .sync import cmd_sync
+from .term_io import make_term, refuse
 from .vocabulary import cmd_vocabulary
 
 __all__ = [
@@ -393,29 +398,67 @@ def main(argv=None, out=None, err=None, env=None):
             agentik_install.restore_parent_env()
         argv = sys.argv[1:]
     argv = list(argv)
+    env_map = os.environ if env is None else env
+
+    try:
+        gflags, rest = term.parse_global_flags(argv, env=env_map)
+    except ValueError as exc:
+        t = make_term(out=out, err=err, env=env_map)
+        return refuse(t, "harness", str(exc), fix="agentik harness help")
 
     # `help <harness-verb>` delegates to the harness parser's `--help`
-    if len(argv) == 2 and argv[0] == "help" and argv[1] in HARNESS_ONLY_VERBS:
-        argv = [argv[1], "--help"]
+    if len(rest) == 2 and rest[0] == "help" and rest[1] in HARNESS_ONLY_VERBS:
+        rest = [rest[1], "--help"]
 
-    first = _first_positional(argv)
+    first = _first_positional(rest)
     if first in ("session", "start", "run-bounded"):
-        argv = _insert_passthrough_separator(argv)
+        rest = _insert_passthrough_separator(rest)
     if first in HARNESS_ONLY_VERBS or first == "describe":
-        if first == "describe" and argv[1:2] == ["sources"]:
+        if first == "describe" and rest[1:2] == ["sources"]:
             from agentik_suite import cli as suite_cli
             return suite_cli.main(argv, env=env, out=out, err=err)
+        if gflags.get("plain") and gflags.get("json_mode"):
+            t = make_term(out=out, err=err, env=env_map)
+            return refuse(t, first, "--json and --plain name two surfaces: give one")
+        if gflags.get("json_mode"):
+            before_dd = rest[:rest.index("--")] if "--" in rest else rest
+            if "--json" not in before_dd:
+                v_idx = rest.index(first)
+                rest = rest[:v_idx + 1] + ["--json"] + rest[v_idx + 1:]
         parser = build_parser()
+        cap_out, cap_err = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                args, extra = parser.parse_known_args(argv)
+            with contextlib.redirect_stdout(cap_out), contextlib.redirect_stderr(cap_err):
+                args, extra = parser.parse_known_args(rest)
                 if args.verb == "describe" and extra and not any(w.startswith("-") for w in extra):
                     args.words = list(args.words or []) + extra
                 elif extra:
                     parser.error("unrecognized arguments: %s" % " ".join(extra))
         except SystemExit as exc:
-            return 2 if exc.code else 0
+            t = make_term(
+                out=out,
+                err=err,
+                env=env_map,
+                plain=gflags.get("plain", False),
+                json_mode=gflags.get("json_mode", False),
+                no_color=gflags.get("no_color", False),
+                force_color=gflags.get("force_color", False),
+                ascii_mode=gflags.get("ascii_mode", False),
+                accessible=gflags.get("accessible", False),
+            )
+            if exc.code:
+                msg = cap_err.getvalue().strip() or "invalid usage"
+                last_ln = msg.splitlines()[-1] if msg else "invalid usage"
+                return refuse(t, first, last_ln, fix="agentik harness %s --help" % first)
+            htext = cap_out.getvalue()
+            if htext:
+                if "--version" in rest:
+                    t.out.put(htext)
+                else:
+                    t.help_page(htext, version=VERSION, tool_name="agentik harness")
+            return 0
         args._env = env
+        args._global_flags = gflags
         return VERBS[args.verb](args, out, err)
 
     from agentik_suite import cli as suite_cli

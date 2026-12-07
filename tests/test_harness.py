@@ -968,6 +968,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.write(
             aset,
             json.dumps({
+                "statusLine": {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host auggie"},
                 "hooks": {
                     "PreToolUse": [
                         {"matcher": "bash", "hooks": [{"type": "command", "command": "/opt/custom/guard.sh"}]}
@@ -999,10 +1000,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertTrue(res_a["ok"])
         with open(aset, encoding="utf-8") as fh:
             adoc = json.load(fh)
-        self.assertEqual(
-            adoc["statusLine"],
-            {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host auggie"},
-        )
+        self.assertNotIn("statusLine", adoc)
         for ev in ("SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"):
             self.assertIn(ev, adoc["hooks"])
         # User's custom /opt/custom/guard.sh hook is preserved alongside agentik-harness
@@ -1157,11 +1155,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertEqual(norm_text["credits_ceiling"], 2000.0)
         self.assertEqual(norm_text["used_ratio"], 0.85)
 
-        # 2. Fake auggie CLI returning JSON credit usage via AGENTIK_AUGGIE_BIN
+        # 2. Fake auggie CLI advertising `--help` + `account` + `--json` via AGENTIK_AUGGIE_BIN
         fake_auggie = os.path.join(self.tmp, "bin", "auggie")
         self.write(
             fake_auggie,
             "#!/usr/bin/python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Manage account\\nOptions:\\n  --json  JSON output')\n"
+            "    sys.exit(0)\n"
             "if sys.argv[1:] == ['account', 'status', '--json']:\n"
             "    print(json.dumps({'usage': {'creditsUsed': 720, 'creditsLimit': 1000}, 'email': 'secret' + '@' + 'example.invalid'}))\n"
             "    sys.exit(0)\n"
@@ -1191,6 +1192,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             snap = collect_band_snapshot(cwd=self.repo, refresh=False, env=env, host="auggie")
             self.assertEqual(snap["auggie_usage"]["used_ratio"], 0.72)
             self.assertEqual(snap["band"]["band"], "paced")
+            self.assertEqual(snap["band"]["bucket"], "auggie")
             self.assertIn("auggie 72%", format_band_markdown(snap))
             sl_line = render_statusline(
                 {"cwd": self.repo, "client": "auggie", "session_id": "aug-probe-1"},
@@ -1200,32 +1202,32 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             )
             self.assertIn("band paced (auggie 72%)", sl_line)
 
-        # 3. Plain-text fallback when JSON subcommands exit non-zero (via temp PATH)
+        # 3. Never runs bare positional `auggie account status` when `--help` lacks `--json`
+        tui_log = os.path.join(self.tmp, "auggie_tui_calls.log")
         text_bin_dir = os.path.join(self.tmp, "path-bin")
         text_auggie = os.path.join(text_bin_dir, "auggie")
         self.write(
             text_auggie,
-            "#!/bin/sh\n"
-            "if [ \"$1\" = account ] && [ \"$2\" = status ] && [ \"$3\" = \"\" ]; then\n"
-            "  echo 'used: 900'\n"
-            "  echo 'remaining: 100'\n"
-            "  echo 'limit: 1000'\n"
-            "  exit 0\n"
-            "fi\n"
-            "exit 2\n",
+            "#!/usr/bin/python3\nimport os, sys\n"
+            "with open(%r, 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Manage account\\n  login  Sign in')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(2)\n" % tui_log,
         )
         os.chmod(text_auggie, 0o755)
         env_path = dict(os.environ, PATH=text_bin_dir + ":" + os.environ.get("PATH", ""), AGENTIK_HOST="auggie")
         env_path.pop("AGENTIK_AUGGIE_BIN", None)
         env_path.pop("AGENTIK_AGY_USAGE_JSON", None)
-        text_res = read_auggie_usage(refresh=True, env=env_path, now=1796533300.0)
-        self.assertTrue(text_res["parsed"])
-        self.assertEqual(text_res["used_ratio"], 0.9)
-        self.assertEqual(len(text_res["probe_attempts"]), 3)
-        self.assertEqual(text_res["probe_attempts"][2]["format"], "text")
-        self.assertTrue(text_res["probe_attempts"][2]["parsed"])
+        nojson_res = read_auggie_usage(refresh=True, env=env_path, now=1796533300.0)
+        self.assertFalse(nojson_res["parsed"])
+        self.assertEqual(nojson_res["probe_attempts"][0]["cmd"], "auggie --help")
+        self.assertEqual(nojson_res["probe_attempts"][0]["key_shape"]["subcommands"], ["account", "login"])
+        with open(tui_log, encoding="utf-8") as tfh:
+            self.assertEqual(tfh.read().splitlines(), ["--help"])
 
-        # 4. Unrecognized JSON key-shape diagnostics scrub all raw secrets and surface `auggie ?`
+        # 4. Unrecognized JSON key-shape diagnostics scrub all raw secrets and surface `auggie ?` + bucket='auggie'
         secret_tok = "tok_live_SECRET_VALUE_999"
         secret_mail = "private.person" + "@" + "corp.invalid"
         secret_org = "AcmeSecretOrg"
@@ -1234,6 +1236,9 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.write(
             unknown_auggie,
             "#!/usr/bin/python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['--help']:\n"
+            "    print('Commands:\\n  account  Account\\nOptions:\\n  --json  JSON')\n"
+            "    sys.exit(0)\n"
             "if '--json' in sys.argv:\n"
             "    print(json.dumps({\n"
             "        'identity': {'email': %r, 'org': %r, 'token': %r},\n"
@@ -1254,12 +1259,14 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertTrue(aug_unk["available"])
         self.assertFalse(aug_unk["parsed"])
         self.assertIsNone(aug_unk["used_ratio"])
+        self.assertEqual(snap_unk["band"]["bucket"], "auggie")
         self.assertIn("auggie ?", format_band_markdown(snap_unk))
 
         attempts = snap_unk["probe_attempts"]
-        self.assertEqual(len(attempts), 3)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]["cmd"], "auggie --help")
         self.assertEqual(
-            attempts[0]["key_shape"],
+            attempts[1]["key_shape"],
             {
                 "identity": {"email": "str", "org": "str", "token": "str"},
                 "deep": {"a": {"b": "dict"}},
@@ -1280,11 +1287,16 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             rc_b, out_b, err_b = self.run_cli("band", "--host", "auggie", "--refresh", "--json")
         self.assertEqual(rc_b, 0, err_b)
         b_doc = json.loads(out_b)
-        self.assertEqual(len(b_doc["probe_attempts"]), 3)
+        self.assertEqual(len(b_doc["probe_attempts"]), 2)
         self.assertEqual(b_doc["auggie_usage"]["parsed"], False)
+        self.assertEqual(b_doc["band"]["bucket"], "auggie")
 
-        # 5. Local $AUGMENT_HOME/usage.json fallback reads numeric credit keys only
+        # 5. Local $AUGMENT_HOME/*.json records scrubbed filenames + key_shape and parses usage.json
         aug_home = os.path.join(self.tmp, "augment-home")
+        self.write(
+            os.path.join(aug_home, "session.json"),
+            json.dumps({"tenantURL": "https://tenant.example.invalid", "accessToken": secret_tok}),
+        )
         self.write(
             os.path.join(aug_home, "usage.json"),
             json.dumps({
@@ -1295,12 +1307,64 @@ class SyncDualRenderAndPlugTest(HarnessBase):
             }),
         )
         env_local = dict(os.environ, AGENTIK_AUGGIE_BIN="", AUGMENT_HOME=aug_home)
-        local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
+        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=OSError("offline")):
+            local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
         self.assertTrue(local_res["parsed"])
         self.assertEqual(local_res["source"], "local")
         self.assertEqual(local_res["used_ratio"], 0.95)
+        local_cmds = {a["cmd"]: a for a in local_res["probe_attempts"] if a["cmd"].startswith("local:")}
+        self.assertIn("local:session.json", local_cmds)
+        self.assertEqual(local_cmds["local:session.json"]["key_shape"], {"tenantURL": "str", "accessToken": "str"})
         self.assertNotIn(secret_tok, json.dumps(local_res))
         self.assertNotIn(secret_mail, json.dumps(local_res))
+        self.assertNotIn("tenant.example.invalid", json.dumps(local_res))
+
+        # 6. HTTPS endpoint probing via $AUGMENT_SESSION_AUTH scrubs portalUrl/tokens/hosts
+        class FakeHTTPResp:
+            def __init__(self, status, body_dict):
+                self.status = status
+                self._raw = json.dumps(body_dict).encode("utf-8")
+
+            def read(self, _n=-1):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        seen_reqs = []
+
+        def fake_urlopen(req, timeout=0):
+            seen_reqs.append((req.full_url, req.get_method(), req.get_header("Authorization"), timeout))
+            if req.full_url.endswith("/get-credit-info"):
+                return FakeHTTPResp(200, {"portalUrl": "https://portal.example.invalid/secret", "creditsUsed": 300, "creditsLimit": 1000})
+            return FakeHTTPResp(404, {})
+
+        env_https = dict(
+            os.environ,
+            AGENTIK_AUGGIE_BIN="",
+            AUGMENT_SESSION_AUTH=json.dumps({
+                "tenantURL": "https://t99.api.augmentcode.invalid",
+                "accessToken": secret_tok,
+            }),
+        )
+        with mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen):
+            https_res = read_auggie_usage(refresh=True, env=env_https, now=1796533500.0)
+        self.assertTrue(https_res["parsed"])
+        self.assertEqual(https_res["source"], "live")
+        self.assertEqual(https_res["used_ratio"], 0.3)
+        self.assertEqual(seen_reqs[0][0], "https://t99.api.augmentcode.invalid/get-credit-info")
+        self.assertEqual(seen_reqs[0][1], "POST")
+        self.assertEqual(seen_reqs[0][2], "Bearer " + secret_tok)
+        self.assertEqual(seen_reqs[0][3], 3)
+        https_att = [a for a in https_res["probe_attempts"] if a["cmd"] == "https:POST /get-credit-info"][0]
+        self.assertTrue(https_att["key_shape"]["has_portal_url"])
+        dumped_https = json.dumps(https_res)
+        self.assertNotIn("portal.example.invalid", dumped_https)
+        self.assertNotIn("t99.api.augmentcode.invalid", dumped_https)
+        self.assertNotIn(secret_tok, dumped_https)
 
 
 if __name__ == "__main__":

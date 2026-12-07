@@ -30,12 +30,12 @@ import time
 import agentik_install
 import agentik_records
 
-from . import apply, plan, prog, settings, sources, status, tools
+from . import apply, plan, prog, settings, sources, status, term, tools
 
 DEADLINE = 30.0
 RESERVED = ("update", "init", "completion", "inbox")
 STATE = {"ok": "ok", "todo": "warn", "blocked": "fail", "warn": "warn"}
-STATUSES = ("ok", "note", "warn", "fail")
+STATUSES = ("ok", "note", "warn", "fail", "unknown")
 SCHEMA = "agentik.doctor/1"
 SCHEMAS = re.compile(r"agentik\.doctor/([0-9]+)\Z")  # an answer of schema 1 or lower counts (R5)
 PLAIN = "\0plain"  # the close that names the doctor alone: no fail's command may close (R7)
@@ -578,9 +578,9 @@ def own_doctors(cmd, entries, described=None, at=None, has_claude=True):
                 key = (name, 2)
                 code, out, state = results.get(key, (None, b"", "timed out"))
         if state == "timed out":
-            c = _check("doctor", "warn", t.text("doctor.tool.slow", secs="%g" % DEADLINE), again)
+            c = _check("doctor", "unknown", t.text("doctor.tool.slow", secs="%g" % DEADLINE), again)
         elif state != "ran":
-            c = _check("doctor", "warn", t.text("doctor.tool.unreadable"), again)
+            c = _check("doctor", "unknown", t.text("doctor.tool.unreadable"), again)
         elif code == 0:
             c = _check("doctor", "ok", t.text("doctor.tool.passed"))
         elif out.strip():
@@ -713,7 +713,7 @@ def _rows(cmd, group, hint, every):
         if every:
             rows.append([c["status"], c["name"], _home(c["detail"], home), after])
             continue
-        if (c["status"] not in ("fail", "warn") and not c.get("absent")) or c is group.get("lead") \
+        if (c["status"] not in ("fail", "warn", "unknown") and not c.get("absent")) or c is group.get("lead") \
                 or (group["one"] and s is None and not c.get("source") and not group.get("lead")):
             continue
         if s is None:
@@ -732,8 +732,12 @@ def _rows(cmd, group, hint, every):
         rows.append(row)
     for (sid, fact), (row, subjects) in folds.items():
         row[2] = cmd.t.text("doctor.fold", fact=fact, subjects=", ".join(subjects))
-    if own is not None:  # a counted answer: each fail, then each warn, then the rest (R6)
-        shown = [c for c in own if c["status"] == "fail"] + [c for c in own if c["status"] == "warn"]
+    if own is not None:  # a counted answer: each fail, then each warn/unknown, then the rest (R6)
+        shown = (
+            [c for c in own if c["status"] == "fail"]
+            + [c for c in own if c["status"] == "unknown"]
+            + [c for c in own if c["status"] == "warn"]
+        )
         rows += [[c["status"], c["name"], _home(c["detail"], home), _under(cmd, c, hint, left)]
                  for c in shown]
         rest = len(own) - len(shown)
@@ -747,6 +751,8 @@ def _mark(group):
     states = [c["status"] for c in group["checks"]]
     if "fail" in states:
         return "fail"
+    if "unknown" in states:
+        return "unknown"
     if "warn" in states:
         return "warn"
     return "note" if group["nocmd"] else "ok"
@@ -760,42 +766,58 @@ def _summary(t, group, waiting):
         return checks[0]["detail"]
     failed = sum(c["status"] == "fail" for c in checks)
     warned = sum(c["status"] == "warn" for c in checks)
-    if not failed and not warned:
+    unknown = sum(c["status"] == "unknown" for c in checks)
+    if not failed and not warned and not unknown:
         text = t.text("doctor.group.one") if len(checks) == 1 else \
             t.text("doctor.group.ok", count=len(checks))
     else:
-        parts = [("doctor.part.failed", failed), ("doctor.part.warned", warned),
-                 ("doctor.part.ok", len(checks) - failed - warned)]
+        ok_n = len(checks) - failed - warned - unknown
+        parts = [
+            ("doctor.part.failed", failed),
+            ("doctor.part.warned", warned),
+            ("doctor.part.unknown", unknown),
+            ("doctor.part.ok", ok_n),
+        ]
         text = ", ".join(t.text(mid, n=n) for mid, n in parts if n)
     return text + (" " + t.text("doctor.part.waiting", n=waiting) if waiting else "")
 
 
-def screen(cmd, groups, failed, warned, total, entries=()):
+def screen(cmd, groups, failed, warned, total, entries=(), unknown=None):
     t = cmd.t
+    if unknown is None:
+        unknown = sum(c["status"] == "unknown" for g in groups for c in g["checks"])
+    glyphs = term.glyphs_for(t.out.mode)
     hint = close_command(cmd, groups)
     closed = None if t.quiet else hint  # -q prints no close, so each row keeps its fix: line
     wide = max(len(g["name"]) for g in groups)
     marks = {g["name"]: _mark(g) for g in groups}
-    mark_w = max(len(t.out.mark(m)[0]) for m in marks.values())
+    mark_w = max(term.columns(glyphs.mark(m)) for m in marks.values())
     for g in groups:
         rows, waiting = _rows(cmd, g, closed, cmd.opts["all"])
         mark = marks[g["name"]]
-        pad = " " * (mark_w - len(t.out.mark(mark)[0]))
+        pad = " " * (mark_w - term.columns(glyphs.mark(mark)))
         t.table([(mark, [(pad + g["name"].ljust(wide), "name"), _summary(t, g, waiting)], None)],
                 indent=0)
         t.table([(None, [(note, "hint")], None) for note in source_notes(cmd, g, entries)], indent=4)
         t.table([(status, [name, detail], after) for status, name, detail, after in rows], indent=4)
-    if failed or warned:
-        t.line("doctor.total", failed=failed, warned=warned, ok=total - failed - warned)
-    else:
-        t.line("doctor.done")
+    grade = (
+        "unhealthy" if failed
+        else ("unknown" if unknown else ("degraded" if warned else "healthy"))
+    )
+    ok_n = max(0, total - failed - warned - unknown)
+    t.reading(
+        grade=grade,
+        need=failed + warned,
+        unknown=unknown,
+        passed=ok_n,
+    )
     if hint == PLAIN:
         t.hint("hint.doctor.fail.plain", doctor=cmd.say("doctor"))
     elif hint == PATH:
         apply.path_close(t, plan.PROFILE_LINE)
     elif hint:
         t.hint("hint.doctor.next", command=hint)
-    elif not failed:
+    elif not failed and not unknown:
         apply.workflow_guidance(t)
 
 
@@ -825,13 +847,17 @@ def do_doctor(cmd, nouns):
     cmd._no_nouns(nouns)
     active_hosts = plan.resolve_hosts(cmd.opts.get("host"), cmd.env, for_doctor=True)
     groups, failed, warned, total, entries = read(cmd, at=home_folder(cmd.env), hosts=active_hosts)
+    checks = [c for g in groups for c in g["checks"]]
+    unknown = sum(c["status"] == "unknown" for c in checks)
+    exit_code = term.grade_exit(checks)
     if cmd.opts["json"]:
         suite = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
-        flat_checks = [{k: c[k] for k in KEYS} for g in groups for c in g["checks"]]
+        flat_checks = [{k: c[k] for k in KEYS} for c in checks]
         cmd.t.json({"schema": SCHEMA, "ok": True, "tool": suite, "hosts": list(active_hosts),
-                    "failed": failed, "warned": warned, "checks": flat_checks, "provider": "none",
+                    "failed": failed, "warned": warned, "unknown": unknown, "checks": flat_checks,
+                    "provider": "none",
                     "tools": [{"name": g["name"], "checks": [{k: c[k] for k in KEYS} for c in g["checks"]],
                                "source": g["source"]} for g in groups]})
     else:
-        screen(cmd, groups, failed, warned, total, entries)
-    return 1 if failed else 0
+        screen(cmd, groups, failed, warned, total, entries, unknown=unknown)
+    return exit_code

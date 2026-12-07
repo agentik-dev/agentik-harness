@@ -15,7 +15,7 @@ import shutil
 import signal
 import time
 
-from . import plan, settings, tools
+from . import plan, settings, term, tools
 
 PS = "/bin/ps"
 PS_ARGS = ("-axo", "pid,ppid,uid,etime,command")
@@ -352,23 +352,30 @@ def _status(cmd, nouns):
         procs = rows(text) if text is not None else None
     found = [check(w, procs, now, cmd.env, os.getuid()) for w in watchers]
     shown = [r for r in found if r["state"] != "running"]
+    outcomes = [
+        "unknown" if r["state"] == "unknown" else ("ok" if r["state"] == "running" else "fail")
+        for r in found
+    ]
+    exit_code = term.grade_exit(outcomes)
     if o["json"]:
         obj = {"schema": "agentik.status/1", "ok": True, "check": True, "watchers": found}
         if bad:
             obj["fault"] = "bad_listing"  # held only when the listing was bad: su1's object as it was
         t.json(obj)
     else:
+        rows = []
         for r in shown:
             if r["state"] == "unknown" and bad:
-                t.line("status.unknown.listing", name=r["name"], path=bad)
+                rows.append(("unknown", [term.name(r["name"]), t.text("status.unknown.listing", name=r["name"], path=bad)], None))
             elif r["state"] == "unknown":
-                t.line("status.unknown", name=r["name"])
+                rows.append(("unknown", [term.name(r["name"]), t.text("status.unknown", name=r["name"])], None))
             elif r["since"] is not None:
-                t.line(LINE[r["state"]] + ".since", name=r["name"], start=r["start"],
-                       when=local(r["since"]))
+                rows.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]] + ".since", name=r["name"], start=r["start"], when=local(r["since"]))], None))
             else:
-                t.line(LINE[r["state"]], name=r["name"], start=r["start"])
+                rows.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]], name=r["name"], start=r["start"])], None))
+        if rows:
+            t.table(rows, indent=0)
     for name in unchecked:
         t.hint("hint.status.unchecked", name=name, path=plan.shown(path, cmd.env.get("HOME")),
                **cmd.slots())
-    return 1 if shown else 0
+    return exit_code

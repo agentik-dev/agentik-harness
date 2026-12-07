@@ -1037,7 +1037,12 @@ def _send(cmd, nouns):
                     "lines": [{"line": line, "kind": kind} for line, kind in found]})
             return 1
         for line, kind in found:
-            t.error("err.issue.send.line", line=line, kind=kind)
+            t.refusal_card(
+                label="issue",
+                state="refused",
+                why=t.text("err.issue.send.line", line=line, kind=kind),
+                err=True,
+            )
         t.hint("hint.issue.mend", _slots(cmd))
         return 1
     repo = send.repo_of(data, public)
@@ -1097,7 +1102,12 @@ def _send(cmd, nouns):
     else:
         t.line("issue.send.url", url=url)
     if not kept:
-        t.error("err.issue.sent.unkept", id=d["id"])
+        t.refusal_card(
+            label="issue",
+            state="warn",
+            why=t.text("err.issue.sent.unkept", id=d["id"]),
+            err=True,
+        )
         return 1
     return 0
 

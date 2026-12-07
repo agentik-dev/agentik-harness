@@ -534,6 +534,11 @@ def _refuse(cmd, found):
                 "lines": [{"line": line, "kind": k} for line, k in found]})
         return 1
     for line, k in found:
-        t.error("err.issues.line", line=line, kind=k)
+        t.refusal_card(
+            label="issues",
+            state="refused",
+            why=t.text("err.issues.line", line=line, kind=k),
+            err=True,
+        )
     t.hint("hint.issues.mend")
     return 1

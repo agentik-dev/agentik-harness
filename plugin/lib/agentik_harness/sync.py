@@ -3,8 +3,11 @@
 import json
 import os
 
+from agentik_term import term
+
 from .agy_assets import auggie_rules_markdown, render_agy_plugin_files
 from .decisions_bridge import sync_agents_md
+from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, load_merged_preferences
 
 __all__ = [
@@ -135,7 +138,7 @@ def _upsert_auggie_event_hook(event_list, cmd_str, matcher=None):
 
 
 def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=False):
-    """Configure Auggie `settings.json` with the unified single-line status bar and guards."""
+    """Configure Auggie `settings.json` with lifecycle guards (no unsupported `statusLine` key)."""
     doc = {}
     if os.path.isfile(settings_path):
         try:
@@ -148,13 +151,12 @@ def _sync_auggie_settings(settings_path, launcher_cmd=DEFAULT_LAUNCHER, dry_run=
             return "unreadable"
 
     updated = json.loads(json.dumps(doc))
-    desired_sl = {
-        "type": "command",
-        "command": "%s statusline --host auggie" % launcher_cmd,
-    }
     cur_sl = updated.get("statusLine")
-    if not (isinstance(cur_sl, dict) and cur_sl.get("command") and not _is_agentik_command(cur_sl.get("command"))):
-        updated["statusLine"] = desired_sl
+    if (
+        (isinstance(cur_sl, dict) and "agentik-harness" in str(cur_sl.get("command") or ""))
+        or (isinstance(cur_sl, str) and "agentik-harness" in cur_sl)
+    ):
+        updated.pop("statusLine", None)
 
     hooks = updated.get("hooks")
     if not isinstance(hooks, dict):
@@ -242,9 +244,23 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
     }
 
 
+_SYNC_STATE = {
+    "wrote": "ok",
+    "fresh": "ok",
+    "preserved": "ok",
+    "would_write": "note",
+    "absent": "note",
+    "skipped": "note",
+    "preserved_custom": "warn",
+    "unreadable": "fail",
+}
+
+
 def cmd_sync(args, out, err):
-    _ = err
     env = getattr(args, "_env", None)
+    t = term_from_args(args, out=out, err=err, env=env)
+    if getattr(args, "plain", False) and getattr(args, "json", False):
+        return refuse(t, "sync", "--json and --plain name two surfaces: give one")
     res = sync_targets(
         host=args.host,
         repos=args.repos,
@@ -253,8 +269,15 @@ def cmd_sync(args, out, err):
         env=env,
     )
     if args.json:
-        out.write(json.dumps(res, indent=2) + "\n")
+        t.json(res)
         return 0
-    for act in res["actions"]:
-        out.write("sync [%s]: %s (%s)\n" % (act["host"], act["target"], act["status"]))
-    return 0
+    actions = res["actions"]
+    if not actions:
+        t.empty_section("sync")
+        return 0
+    rows = []
+    for act in actions:
+        st = _SYNC_STATE.get(act["status"], "note")
+        rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
+    t.table(rows)
+    return term.grade_exit([_SYNC_STATE.get(a["status"], "note") for a in actions])

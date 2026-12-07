@@ -985,9 +985,15 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         with open(cset, encoding="utf-8") as fh:
             cdoc = json.load(fh)
         self.assertEqual(cdoc["model"], "opus")
+        expected_launcher = os.path.join(
+            os.path.abspath(env.get("HOME") or os.path.expanduser("~")),
+            ".local",
+            "bin",
+            "agentik-harness",
+        )
         self.assertEqual(
             cdoc["statusLine"],
-            {"type": "command", "command": "~/.local/bin/agentik-harness statusline --host claude"},
+            {"type": "command", "command": "%s statusline --host claude" % expected_launcher},
         )
         # Second run is fresh; custom non-agentik statusLine is preserved
         res_c2 = sync_targets(host="claude", repos=[self.repo], env=env)

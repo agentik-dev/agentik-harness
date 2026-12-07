@@ -437,6 +437,15 @@ def _safe_reset_at(val):
     return None
 
 
+def _scrub_shape_key(key):
+    s = str(key)
+    if "/" in s or "\\" in s:
+        return "<path>"
+    if "@" in s or len(s) > 64:
+        return "<redacted_key>"
+    return s
+
+
 def _key_shape(obj, depth=0):
     """Map dict keys strictly to value type names up to depth 3; never keep raw strings."""
     if isinstance(obj, bool):
@@ -454,8 +463,18 @@ def _key_shape(obj, depth=0):
     if isinstance(obj, dict):
         if depth >= 3:
             return "dict"
-        return {str(k): _key_shape(v, depth + 1) for k, v in list(obj.items())[:40]}
+        return {_scrub_shape_key(k): _key_shape(v, depth + 1) for k, v in list(obj.items())[:40]}
     return type(obj).__name__
+
+
+def _sanitize_user_tier(val):
+    if not isinstance(val, str):
+        return None
+    s = val.strip()
+    if not s or "@" in s or "/" in s or "\\" in s:
+        return None
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", s).strip("_")[:24]
+    return cleaned or None
 
 
 def _walk_auggie_dicts(root):
@@ -793,7 +812,194 @@ def _is_allowed_auggie_url(url):
     return False
 
 
-def _probe_auggie_https(tenant_url, access_token):
+_AUGGIE_BUNDLE_EXTS = (".js", ".mjs", ".cjs")
+_AUGGIE_BUNDLE_READ_CAP = 25 * 1024 * 1024
+_AUGGIE_BUNDLE_RE = re.compile(
+    r"""["']/?((?:get-|billing|credit|usage|subscription|quota|balance|plan|account)[a-z0-9/_-]{2,48})["']"""
+)
+_AUGGIE_BUNDLE_NOISE = frozenset({
+    "get-models", "get-model", "get-version", "get-help", "get-started",
+    "get-item", "get-items", "get-value", "get-values",
+    "get-attribute", "get-attributes", "get-property", "get-properties",
+    "get-element", "get-elements", "get-state", "get-config",
+    "get-option", "get-options", "get-setting", "get-settings",
+    "get-name", "get-type", "get-id", "get-key", "get-keys",
+    "get-data", "get-text", "get-url", "get-path", "get-paths",
+    "get-file", "get-files", "get-dir", "get-line", "get-lines",
+    "get-size", "get-count", "get-index", "get-node", "get-nodes",
+    "get-parent", "get-child", "get-children", "get-style", "get-class",
+    "get-error", "get-errors", "get-message", "get-messages",
+    "get-header", "get-headers", "get-body", "get-user", "get-token",
+    "get-session", "get-sessions", "get-workspace", "get-clipboard",
+    "get-env", "get-now", "get-time", "get-date",
+    "account-id", "account_id", "billing-id", "billing_id",
+    "credit-card", "credit_card", "plan-id", "plan_id",
+    "plan-mode", "plan_mode", "subscription-id", "subscription_id",
+    "usage-count", "usage_count",
+})
+
+
+def _auggie_endpoint_priority(ep):
+    if any(tok in ep for tok in ("credit", "billing", "usage", "balance")):
+        return (0, len(ep), ep)
+    if any(tok in ep for tok in ("quota", "subscription")):
+        return (1, len(ep), ep)
+    if any(tok in ep for tok in ("plan", "account")):
+        return (2, len(ep), ep)
+    return (3, len(ep), ep)
+
+
+def _is_valid_bundle_endpoint(cand):
+    if not cand or cand in _AUGGIE_BUNDLE_NOISE:
+        return False
+    if cand.endswith(("-", "_", "/")) or "//" in cand or "__" in cand:
+        return False
+    if cand.startswith(("get-element", "get-attr", "get-prop", "get-react", "get-dom", "get-css")):
+        return False
+    if not cand.startswith("get-") and "-" not in cand and "/" not in cand and "_" not in cand:
+        return False
+    return True
+
+
+def _discover_auggie_bundle_endpoints(auggie_bin):
+    """Inspect `.js`/`.mjs`/`.cjs` files around `realpath(auggie_bin)` for RPC/API path literals."""
+    if not auggie_bin:
+        return []
+    try:
+        real_bin = os.path.realpath(str(auggie_bin))
+    except OSError:
+        return []
+    if not os.path.isfile(real_bin):
+        return []
+
+    bin_dir = os.path.dirname(real_bin)
+    pkg_root = bin_dir
+    cur = bin_dir
+    for _ in range(3):
+        if os.path.isfile(os.path.join(cur, "package.json")):
+            pkg_root = cur
+            break
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+
+    candidates = []
+    seen_real = set()
+
+    def _add_file(fpath):
+        if not fpath.endswith(_AUGGIE_BUNDLE_EXTS) or not os.path.isfile(fpath):
+            return
+        try:
+            rf = os.path.realpath(fpath)
+        except OSError:
+            return
+        if rf not in seen_real:
+            seen_real.add(rf)
+            candidates.append(rf)
+
+    _add_file(real_bin)
+    try:
+        for fn in sorted(os.listdir(bin_dir)):
+            _add_file(os.path.join(bin_dir, fn))
+    except OSError:
+        pass
+
+    for dirpath, dirnames, filenames in os.walk(pkg_root, followlinks=False):
+        rel = os.path.relpath(dirpath, pkg_root)
+        depth = 0 if rel == "." else len(rel.split(os.sep))
+        dirnames[:] = sorted(d for d in dirnames if d not in ("node_modules", ".git"))
+        if depth >= 2:
+            dirnames[:] = []
+        for fn in sorted(filenames):
+            _add_file(os.path.join(dirpath, fn))
+
+    found = set()
+    bytes_read = 0
+    for fpath in candidates:
+        if bytes_read >= _AUGGIE_BUNDLE_READ_CAP:
+            break
+        remaining = _AUGGIE_BUNDLE_READ_CAP - bytes_read
+        try:
+            with open(fpath, "rb") as fh:
+                raw = fh.read(remaining)
+        except OSError:
+            continue
+        bytes_read += len(raw)
+        text = raw.decode("utf-8", errors="ignore")
+        for m in _AUGGIE_BUNDLE_RE.finditer(text):
+            ep = m.group(1)
+            if _is_valid_bundle_endpoint(ep):
+                found.add(ep)
+
+    if not found:
+        return []
+    ranked = sorted(found, key=_auggie_endpoint_priority)
+    return sorted(ranked[:25])
+
+
+def _do_auggie_http_request(label, method, url, body, headers, timeout):
+    status_code = None
+    key_shape = None
+    parsed = False
+    error_kind = None
+    norm = None
+    raw_body = ""
+    user_tier = None
+    try:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status_code = getattr(resp, "status", None) or resp.getcode()
+            raw_bytes = resp.read(262144)
+            raw_body = raw_bytes.decode("utf-8", "replace").strip()
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        error_kind = "http_%d" % exc.code
+    except urllib.error.URLError:
+        error_kind = "network_error"
+    except (OSError, TimeoutError, ValueError):
+        error_kind = "request_error"
+
+    if status_code == 200:
+        doc = None
+        if raw_body:
+            try:
+                loaded = json.loads(raw_body)
+                if isinstance(loaded, dict):
+                    doc = loaded
+                    key_shape = _key_shape(doc)
+                    if _has_portal_url(doc):
+                        key_shape["has_portal_url"] = True
+                    if label == "https:POST /get-models" and "user_tier" in doc:
+                        user_tier = _sanitize_user_tier(doc.get("user_tier"))
+            except ValueError:
+                doc = None
+        if doc is not None:
+            norm = normalize_auggie_usage(doc)
+            if norm and norm.get("used_ratio") is not None:
+                parsed = True
+            else:
+                norm = None
+                error_kind = "unrecognized_schema"
+        else:
+            error_kind = "empty_output" if not raw_body else "invalid_json"
+    elif status_code is not None and error_kind is None:
+        error_kind = "http_%d" % status_code
+
+    attempt = {
+        "cmd": label,
+        "exit_code": status_code,
+        "format": "json",
+        "parsed": parsed,
+        "key_shape": key_shape,
+        "error_kind": error_kind,
+    }
+    if user_tier:
+        attempt["user_tier"] = user_tier
+    return (norm if parsed else None), attempt, status_code
+
+
+def _probe_auggie_https(tenant_url, access_token, extra_endpoints=None):
     """Probe read-only Auggie HTTPS endpoints in-process without logging URLs, hosts, or tokens."""
     if not tenant_url or not access_token or not _is_allowed_auggie_url(tenant_url):
         return None, None, []
@@ -804,6 +1010,7 @@ def _probe_auggie_https(tenant_url, access_token):
         ("https:POST /get-models", "POST", tenant_url + "/get-models", b"{}"),
         ("https:GET /api/subscription", "GET", "https://app.augmentcode.com/api/subscription", None),
     )
+    builtin_paths = {"get-credit-info", "get-credits", "get-subscription-info", "get-models"}
     attempts = []
     headers = {
         "Authorization": "Bearer %s" % access_token,
@@ -811,60 +1018,35 @@ def _probe_auggie_https(tenant_url, access_token):
         "Accept": "application/json",
     }
     for label, method, url, body in endpoints:
-        status_code = None
-        key_shape = None
-        parsed = False
-        error_kind = None
-        norm = None
-        raw_body = ""
-        try:
-            req = urllib.request.Request(url, data=body, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                status_code = getattr(resp, "status", None) or resp.getcode()
-                raw_bytes = resp.read(262144)
-                raw_body = raw_bytes.decode("utf-8", "replace").strip()
-        except urllib.error.HTTPError as exc:
-            status_code = exc.code
-            error_kind = "http_%d" % exc.code
-        except urllib.error.URLError:
-            error_kind = "network_error"
-        except (OSError, TimeoutError, ValueError):
-            error_kind = "request_error"
-
-        if status_code == 200:
-            doc = None
-            if raw_body:
-                try:
-                    loaded = json.loads(raw_body)
-                    if isinstance(loaded, dict):
-                        doc = loaded
-                        key_shape = _key_shape(doc)
-                        if _has_portal_url(doc):
-                            key_shape["has_portal_url"] = True
-                except ValueError:
-                    doc = None
-            if doc is not None:
-                norm = normalize_auggie_usage(doc)
-                if norm and norm.get("used_ratio") is not None:
-                    parsed = True
-                else:
-                    norm = None
-                    error_kind = "unrecognized_schema"
-            else:
-                error_kind = "empty_output" if not raw_body else "invalid_json"
-        elif status_code is not None and error_kind is None:
-            error_kind = "http_%d" % status_code
-
-        attempts.append({
-            "cmd": label,
-            "exit_code": status_code,
-            "format": "json",
-            "parsed": parsed,
-            "key_shape": key_shape,
-            "error_kind": error_kind,
-        })
-        if parsed and norm is not None:
+        norm, attempt, _status = _do_auggie_http_request(
+            label, method, url, body, headers, timeout=3
+        )
+        attempts.append(attempt)
+        if norm is not None:
             return norm, "live", attempts
+
+    candidates = []
+    for ep in extra_endpoints or ():
+        clean_ep = str(ep or "").lstrip("/")
+        if clean_ep and clean_ep not in builtin_paths and _auggie_endpoint_priority(clean_ep)[0] <= 1:
+            candidates.append(clean_ep)
+    candidates = sorted(set(candidates), key=_auggie_endpoint_priority)[:6]
+
+    for ep in candidates:
+        url = tenant_url + "/" + ep
+        norm, attempt, status = _do_auggie_http_request(
+            "https:POST /" + ep, "POST", url, b"{}", headers, timeout=2.5
+        )
+        attempts.append(attempt)
+        if norm is not None:
+            return norm, "live", attempts
+        if status == 405:
+            norm_g, attempt_g, _status_g = _do_auggie_http_request(
+                "https:GET /" + ep, "GET", url, None, headers, timeout=2.5
+            )
+            attempts.append(attempt_g)
+            if norm_g is not None:
+                return norm_g, "live", attempts
     return None, None, attempts
 
 
@@ -959,9 +1141,21 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
     if auggie_bin:
         norm, source, attempts = _probe_auggie_cli(auggie_bin, env)
     if norm is None:
+        bundle_endpoints = _discover_auggie_bundle_endpoints(auggie_bin) if auggie_bin else []
+        if bundle_endpoints:
+            attempts.append({
+                "cmd": "bundle:endpoints",
+                "exit_code": None,
+                "format": "js",
+                "parsed": False,
+                "key_shape": {"endpoints": bundle_endpoints[:25]},
+                "error_kind": None,
+            })
         tenant_url, access_token = _load_auggie_session_auth(env)
         if tenant_url and access_token:
-            hnorm, hsrc, hattempts = _probe_auggie_https(tenant_url, access_token)
+            hnorm, hsrc, hattempts = _probe_auggie_https(
+                tenant_url, access_token, extra_endpoints=bundle_endpoints
+            )
             attempts.extend(hattempts)
             if hnorm is not None:
                 norm, source = hnorm, hsrc
@@ -970,8 +1164,14 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
     if norm is None and lnorm is not None:
         norm, source = lnorm, lsrc
 
+    user_tier = None
+    for att in attempts:
+        if att.get("user_tier"):
+            user_tier = att["user_tier"]
+            break
+
     available = bool(auggie_bin or any(
-        a["cmd"].startswith(("local:", "https:")) for a in attempts
+        a["cmd"].startswith(("local:", "https:", "bundle:")) for a in attempts
     ))
     parsed = bool(norm is not None and norm.get("used_ratio") is not None)
     if source is None:
@@ -985,6 +1185,7 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
         "credits_remaining": norm["credits_remaining"] if norm else None,
         "used_ratio": norm["used_ratio"] if norm else None,
         "reset_at": norm["reset_at"] if norm else None,
+        "user_tier": user_tier,
         "probe_attempts": attempts,
         "updated_at_epoch": round(now, 3),
     }

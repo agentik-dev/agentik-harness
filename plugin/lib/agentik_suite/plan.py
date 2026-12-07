@@ -100,6 +100,14 @@ def own_command(lib, tool):
         return os.path.join(lib, tool)
 
 
+def _own_cmd_prefix(lib, tool):
+    """Shell-quoted command prefix to run this command, invoking python -I on a frozen runner."""
+    exe = own_command(lib, tool)
+    if agentik_install.is_frozen(lib):
+        return "%s -I %s" % (shlex.quote(sys.executable), shlex.quote(exe))
+    return shlex.quote(exe)
+
+
 def own_door(lib):
     """The door this command's install-cli writes: the plugin's bin/agentik, or the tree's."""
     if agentik_install.is_frozen(lib):
@@ -475,7 +483,7 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
     # 5: the suite's own launcher and the door, each placed by this command's own install-cli
     own = os.path.join(bindir, tool)
     read = agentik_install.read_launcher(own)
-    place = "%s install-cli" % shlex.quote(own_command(lib, tool))
+    place = "%s install-cli" % _own_cmd_prefix(lib, tool)
     theirs, newer = (read or {}).get("version"), False
     if theirs and theirs != version:
         a, b = agentik_install.order(theirs), agentik_install.order(version)
@@ -513,18 +521,27 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
     else:
         steps.append(_step(5, "door", "todo", shown(door, home), "setup.door.place", place))
 
-    # 5b: multi-host preference and plugin sync (Antigravity / Auggie)
-    if "agy" in active_hosts or "auggie" in active_hosts:
-        from agentik_harness.sync import default_agy_plugin_dir, sync_targets
+    # 5b: multi-host preference and plugin sync (Claude Code / Antigravity / Auggie)
+    if active_hosts:
+        from agentik_harness.sync import default_agy_plugin_dir, default_claude_settings_path, sync_targets
         from agentik_harness.yaml_lite import find_git_top
         target_cwd = _cwd(cwd) or home
-        runner_exe = own_command(lib, tool)
+        runner_prefix = _own_cmd_prefix(lib, tool)
+        if "claude" in active_hosts:
+            csettings = default_claude_settings_path(env)
+            sres = sync_targets(host="claude", repos=[target_cwd] if target_cwd else None,
+                                dry_run=True, env=env)
+            stale = any(a["status"] == "would_write" for a in sres["actions"])
+            scmd = "%s sync --host claude" % runner_prefix
+            steps.append(_step(5, "host", "todo" if stale else "ok", shown(csettings, home),
+                               "setup.host.sync" if stale else "setup.host.ok",
+                               scmd if stale else None, host="claude"))
         if "agy" in active_hosts:
             pdir = default_agy_plugin_dir(env)
             sres = sync_targets(host="agy", repos=[target_cwd] if target_cwd else None,
                                 dry_run=True, env=env)
             stale = any(a["status"] == "would_write" for a in sres["actions"])
-            scmd = "%s sync --host agy" % shlex.quote(runner_exe)
+            scmd = "%s sync --host agy" % runner_prefix
             steps.append(_step(5, "host", "todo" if stale else "ok", shown(pdir, home),
                                "setup.host.sync" if stale else "setup.host.ok",
                                scmd if stale else None, host="agy"))
@@ -533,7 +550,7 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
             aug_dst = os.path.join(top, ".augment", "rules", "agentik.md")
             sres = sync_targets(host="auggie", repos=[top], dry_run=True, env=env)
             stale = any(a["status"] == "would_write" for a in sres["actions"])
-            scmd = "%s sync --host auggie %s" % (shlex.quote(runner_exe), shlex.quote(top))
+            scmd = "%s sync --host auggie %s" % (runner_prefix, shlex.quote(top))
             steps.append(_step(5, "host", "todo" if stale else "ok", shown(aug_dst, home),
                                "setup.host.sync" if stale else "setup.host.ok",
                                scmd if stale else None, host="auggie"))
@@ -574,9 +591,9 @@ def build(names, env, lib, tool, version, cwd=None, hosts=None):
             steps.append(_step(7, "doctor", "ok", tool, "setup.doctor.none"))
     else:
         h_label = active_hosts[0] if len(active_hosts) == 1 else "all"
-        doc_exe = own if read is not None else own_command(lib, tool)
+        doc_cmd = shlex.quote(own) if read is not None else _own_cmd_prefix(lib, tool)
         steps.append(_step(7, "doctor", "todo", tool, "setup.doctor.host",
-                           "%s doctor --host %s" % (shlex.quote(doc_exe), shlex.quote(h_label)),
+                           "%s doctor --host %s" % (doc_cmd, shlex.quote(h_label)),
                            line="later", host=h_label, tool=tool))
 
     # with step 1 blocked no line can work yet, so no step names one to run, and the door's row,

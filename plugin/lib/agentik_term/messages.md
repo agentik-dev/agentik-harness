@@ -411,6 +411,10 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `update.doctor`: the doctor reads every tool once the steps above have run
 - `update.skip.folder`: `{name}` comes from a folder; pull it there yourself.
 - `update.skip.id`: `{id}` as the file has it is no plugin id, so update runs nothing for it.
+- `update.skip.legacy`: `{id}` is retired in favor of agentik-harness, so update skips it.
+- `update.source.pull`: clean checkout of `{name}` with upstream; update pulls it
+- `update.source.reinstall`: reinstall `{name}` from its local checkout
+- `update.source.warn`: warn: could not refresh `{name}` checkout (`{why}`)
 - `update.suite.checkout`: agentik-suite `{version}` was placed from `{path}`, which update does not pull
 - `update.suite.checkout.gone`: agentik-suite `{version}` was placed from `{path}`, which is no longer a checkout
 - `update.suite.checkout.none`: agentik-suite `{version}` came from a checkout its command does not name

@@ -32,6 +32,9 @@ def default_claude_settings_path(env=None):
     override = env.get("AGENTIK_CLAUDE_SETTINGS")
     if override:
         return os.path.abspath(os.path.expanduser(override))
+    cdir = env.get("CLAUDE_CONFIG_DIR")
+    if cdir:
+        return os.path.join(os.path.abspath(os.path.expanduser(cdir)), "settings.json")
     home = env.get("HOME") or os.path.expanduser("~")
     return os.path.join(os.path.abspath(home), ".claude", "settings.json")
 

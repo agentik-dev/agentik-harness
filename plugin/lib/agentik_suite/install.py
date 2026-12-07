@@ -11,7 +11,7 @@ import os
 
 import agentik_install
 
-from . import plan
+from . import checkouts, plan
 
 SCHEMA = "agentik.install-cli/1"
 KEYS = ("launcher", "tree", "version", "door", "door_fate", "on_path")
@@ -29,6 +29,8 @@ def do_install_cli(cmd, nouns):
     except (OSError, KeyError, ValueError) as e:
         raise cmd.Usage("install_failed", "err.install", again, exit_code=1,
                         why=str(e) or type(e).__name__, **cmd.slots())
+    if not o["dry_run"]:
+        checkouts.record_sources(cmd.lib, cmd.env, cwd=getattr(cmd, "cwd", None))
     if o["json"]:
         obj = {"schema": SCHEMA, "ok": True}
         obj.update((k, done[k]) for k in KEYS)

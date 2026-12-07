@@ -28,12 +28,14 @@ import sys
 
 import agentik_install
 
-from . import apply, doctor, plan, prog, term, tools
+from . import apply, checkouts, doctor, plan, prog, term, tools
 
 SCHEMA = "agentik.update/1"
 SESSION_WALL = 10
 PS_WALL = 10
-SUITE = "suite"
+SUITE = "harness"
+LEGACY_SUITE = "suite"
+SUITE_TOOLS = ("agentik-harness", "agentik-suite")
 HOLDS = ("run", "gate", "plan")
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")  # where `ps -E` starts a process's environment
 # setup's failure and ran-nothing lines, as update's own, so update's screen names the verb that
@@ -185,6 +187,8 @@ class Update:
         self.hosts = plan.resolve_hosts(self.o.get("host"), self.env)
         self.has_claude = "claude" in self.hosts
         self.own_short = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
+        self.suite_name = self.own_short
+        self.sources = {}
         self.nouns = list(dict.fromkeys(nouns))
         self.home = self.env.get("HOME") or ""
         self.config = self.env.get("CLAUDE_CONFIG_DIR") or os.path.join(self.home, ".claude")
@@ -197,8 +201,13 @@ class Update:
     # ---- the scope (R2) ---------------------------------------------------------------------
 
     def scope(self):
+        self.sources = {} if self.env.get("AGENTIK_SKIP_SOURCE_PULL") else checkouts.load_recorded_sources(self.env)
         known = tools.known(self.env, self.cmd.lib)
-        allowed = set(known) | {SUITE, self.own_short}
+        allowed = set(known) | {SUITE, LEGACY_SUITE, self.own_short}
+        if "agentik-observer" in self.sources:
+            allowed |= {"agentik-observer", "observer"}
+        if "agentik-harness" in self.sources:
+            allowed |= {"agentik-harness", "harness"}
         for name in self.nouns:
             if name not in allowed:  # a name, and no tool's (up4 R4)
                 raise self.cmd.Refusal("bad_name", "err.update.unknown", self.cmd.say("update", "--dry-run"),
@@ -209,25 +218,54 @@ class Update:
             self.suite = None
             self.shown = list(self.hosts)
             return
-        names = self.nouns or [n for n in known if n != SUITE] + [SUITE]
-        self.names = [n for n in names if n != SUITE] + ([SUITE] if SUITE in names else [])
+        if self.nouns:
+            names = list(self.nouns)
+        else:
+            names = [n for n in known if n not in (self.suite_name, LEGACY_SUITE)]
+            if LEGACY_SUITE in known and self.own_short != LEGACY_SUITE:
+                names.append(LEGACY_SUITE)
+            names.append(self.suite_name)
+        self.names = [n for n in names if n != self.suite_name] + (
+            [self.suite_name] if self.suite_name in names else []
+        )
         rows = tools.rows(self.env, self.cmd.lib, self.cmd.cwd, names=self.names)
         self.tools, self.skips, self.shown, self.absent = [], {}, [], []
         self.suite = None
         for name in self.names:
+            if name in ("agentik-observer", "observer") and "agentik-observer" in self.sources and name not in known:
+                self.shown.append(name)
+                continue
+            if name == "agentik-harness" and name not in known:
+                if self.suite_name not in self.shown:
+                    self.shown.append(self.suite_name)
+                continue
             row = rows[name]
+            if name == LEGACY_SUITE and self.own_short != LEGACY_SUITE:
+                if _standing(row):
+                    self.skips[name] = plan._step(2, "skip", "todo", name, "update.skip.legacy",
+                                                  id=row["plugin"])
+                    self.shown.append(name)
+                elif row["kind"] == "absent":
+                    if name in self.nouns:
+                        self.absent.append(name)
+                else:
+                    step = plan._plugin_row(2, name, row, self.home)[0]
+                    step["command"] = None
+                    self.skips[name] = step
+                    self.shown.append(name)
+                continue
             if _standing(row) and not plugin_id(row["plugin"]):
                 self.skips[name] = plan._step(2, "skip", "todo", name, "update.skip.id",
                                               id=term.clean(row["plugin"]))
                 self.shown.append(name)
             elif _standing(row):
                 entry = {"name": name, "plugin": row["plugin"], "from": row["version"]}
-                if name == SUITE:
+                if name == self.suite_name:
                     self.suite = entry
                 else:
                     self.tools.append(entry)
                 self.shown.append(name)
-            elif name == SUITE:
+            elif name == self.suite_name:
                 self.shown.append(name)
             elif row["kind"] == "absent":
                 if name in self.nouns:
@@ -265,7 +303,42 @@ class Update:
                 steps.append(self.skips[name])
         return steps
 
-    def tail(self, only=None):
+    def selected_sources(self):
+        if not self.sources:
+            return []
+        if not self.nouns:
+            return [(n, self.sources[n]) for n in checkouts.TRACKED_TOOLS if n in self.sources]
+        picked = []
+        if any(n in ("agentik-observer", "observer") for n in self.nouns) and "agentik-observer" in self.sources:
+            picked.append(("agentik-observer", self.sources["agentik-observer"]))
+        if (any(n in (self.suite_name, "agentik-harness", LEGACY_SUITE) for n in self.nouns)
+                and "agentik-harness" in self.sources):
+            picked.append(("agentik-harness", self.sources["agentik-harness"]))
+        return picked
+
+    def source_steps(self):
+        steps = []
+        for name, repo_path in self.selected_sources():
+            clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
+            if not clean:
+                continue
+            steps.append(plan._step(4, "source", "todo", plan.shown(repo_path, self.home),
+                                    "update.source.pull",
+                                    "git -C %s pull --ff-only" % shlex.quote(repo_path), name=name))
+            if name == "agentik-observer":
+                if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
+                    steps.append(plan._step(4, "source", "todo", "agentik-observer",
+                                            "update.source.reinstall",
+                                            "uv tool install %s" % shlex.quote(repo_path), name=name))
+            elif name == "agentik-harness":
+                installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
+                if os.path.isfile(installer) and os.access(installer, os.X_OK):
+                    steps.append(plan._step(4, "source", "todo", "agentik-harness",
+                                            "update.source.reinstall",
+                                            "%s install-cli" % shlex.quote(installer), name=name))
+        return steps
+
+    def tail(self, only=None, include_sources=True):
         """Steps 3 to 5, from the finder as it reads now: setup's step 4 rows for each tool, its
         step 5 rows for the suite's own command and the door, and the doctor (R4, R5, R6). A tool
         the finder now reads absent is gone and gets no row here (review 1 F4); a step 3 row of
@@ -281,26 +354,17 @@ class Update:
         steps += [dict(s, n=3) for s in built if s["n"] == 4]
         if only is not None:
             return steps if not any(s["state"] == "blocked" for s in self.prereqs) else []
-        if not self.has_claude or cmd.tool != "agentik-suite":
-            steps += [dict(s, n=4) for s in built if s["n"] == 5]
-        elif self.suite and self.suite not in self.gone:
-            row = read[SUITE]
+        if self.has_claude and cmd.tool in SUITE_TOOLS and self.suite and self.suite not in self.gone:
+            row = read[self.suite_name]
             root, ver = row["root"], row["version"]
             if isinstance(root, str) and isinstance(ver, str) and ver:
                 own = plan.build([], self.env, os.path.join(root, "lib"), cmd.tool, ver,
                                  cwd=cmd.cwd, hosts=self.hosts)
                 steps += [dict(s, n=4) for s in own if s["n"] == 5]
-        elif SUITE in self.names and SUITE not in self.skips:  # a note, never ok (row up2 R2)
-            path = self.named()
-            if path and agentik_install._plain_checkout(path):
-                steps.append(plan._step(4, "suite", "todo", cmd.tool, "update.suite.checkout",
-                                        version=cmd.version, path=plan.shown(path, self.home)))
-            elif path:  # named, and no longer a checkout (review 1 F1)
-                steps.append(plan._step(4, "suite", "todo", cmd.tool, "update.suite.checkout.gone",
-                                        version=cmd.version, path=plan.shown(path, self.home)))
-            else:
-                steps.append(plan._step(4, "suite", "todo", cmd.tool, "update.suite.checkout.none",
-                                        version=cmd.version))
+        else:
+            steps += [dict(s, n=4) for s in built if s["n"] == 5]
+        if include_sources:
+            steps += self.source_steps()
         doc_args = ("doctor", "--host", self.o["host"]) if self.o.get("host") else ("doctor",)
         steps.append(plan._step(5, "doctor", "todo", "doctor", "update.doctor", cmd.say(*doc_args)))
         if any(s["state"] == "blocked" for s in self.prereqs):
@@ -325,7 +389,7 @@ class Update:
 
     def named(self):
         """The path the suite's launcher names on its `CHECKOUT=` line (row up2 R1), or None."""
-        found = agentik_install.read_launcher(os.path.join(self.bindir, "agentik-" + SUITE))
+        found = agentik_install.read_launcher(os.path.join(self.bindir, self.cmd.tool))
         return (found or {}).get("checkout") or None
 
     def checkout(self):
@@ -339,11 +403,9 @@ class Update:
         return "git -C %s pull --ff-only && %s/setup" % (q, q)
 
     def suite_close(self):
-        """The close's last lines for a suite placed from a checkout: the reason, then the one
-        `next:` that moves it (R2): the pull where the launcher names a checkout that stands, else
-        the suite plugin's install, whether or not the marketplace lists it (review 1 F1, F2)."""
+        """The close's last lines for a legacy suite placed from a checkout."""
         if (not self.has_claude or self.cmd.tool != "agentik-suite" or self.suite is not None
-                or SUITE not in self.names or SUITE in self.skips or self.t.quiet):
+                or self.suite_name not in self.names or self.suite_name in self.skips or self.t.quiet):
             return
         path = self.checkout()
         if path:
@@ -514,6 +576,44 @@ class Update:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
 
+    def _refresh_sources(self, ran, wrote):
+        """Pull clean source-backed checkouts with upstreams and reinstall observer/harness."""
+        did_any = False
+        for name, repo_path in self.selected_sources():
+            clean, _ = checkouts.git_clean_and_upstream(repo_path, self.env)
+            if not clean:
+                continue
+            pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
+            if not self.t.quiet:
+                self.t.line("setup.running", err=True, command=pull_cmd)
+                self.t.flush()
+            rc, why = checkouts.pull_ff_only(repo_path, self.env, timeout=30)
+            ran.append({"n": 4, "command": pull_cmd, "exit": rc})
+            if rc != 0:
+                if not self.t.quiet:
+                    self.t.line("update.source.warn", err=True, style="hint",
+                                name=name, why=why or ("exit %d" % rc))
+                continue
+            did_any = True
+            if name == "agentik-observer":
+                if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
+                    res = self.execute({"n": 4, "command": "uv tool install %s" % shlex.quote(repo_path)},
+                                       ran, wrote)
+                    if res["why"] or res["exit"] != 0:
+                        if not self.t.quiet:
+                            self.t.line("update.source.warn", err=True, style="hint",
+                                        name=name, why=res["last"] or res["why"] or ("exit %s" % res["exit"]))
+            elif name == "agentik-harness":
+                installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
+                if os.path.isfile(installer) and os.access(installer, os.X_OK):
+                    res = self.execute({"n": 4, "command": "%s install-cli" % shlex.quote(installer)},
+                                       ran, wrote)
+                    if res["why"] or res["exit"] != 0:
+                        if not self.t.quiet:
+                            self.t.line("update.source.warn", err=True, style="hint",
+                                        name=name, why=res["last"] or res["why"] or ("exit %s" % res["exit"]))
+        return did_any
+
     def _run(self, steps):
         t, ran, wrote, failure, placed = self.t, [], [], None, False
         moved, before = [], []  # the plugins step 2 moved; the commands placed before a stop (up4 R3)
@@ -533,9 +633,11 @@ class Update:
             if failure and moved:  # `before` is filled as it goes, so an interrupt keeps it (review 1 F2)
                 cause = failure
                 broke = self.place(moved, ran, wrote, before)
+            if failure is None and self._refresh_sources(ran, wrote):
+                placed = True
             done = set()
             while failure is None:  # steps 3 and 4 from the finder read again, after each command
-                rows = self.runnable(self.detail(self.tail()))
+                rows = self.runnable(self.detail(self.tail(include_sources=False)))
                 if not rows:
                     break
                 if rows[0]["command"] in done:
@@ -556,7 +658,7 @@ class Update:
             self.current = None
         apply._ignore()
         code = (failure[2] if len(failure) > 2 else 1) if failure else 0
-        left = [] if failure else [s for s in self.detail(self.tail()) if s.get("left")]  # F4, F5
+        left = [] if failure else [s for s in self.detail(self.tail(include_sources=False)) if s.get("left")]  # F4, F5
         if left or (self.gone and not failure):
             code = 1
         if ran:
@@ -614,7 +716,7 @@ class Update:
                      self.page_row(e, after, pages[e["name"]]) if e in moved and e["name"] in pages else
                      ("ok", [t.text("update.tool.moved", name=e["name"], old=e["from"], new=after.get(e["name"]))
                              if e in moved else  # the suite's row speaks of the plugin (R3)
-                             t.text("update.suite.same" if e["name"] == SUITE else "update.tool.same",
+                             t.text("update.suite.same" if e["name"] == self.suite_name else "update.tool.same",
                                     name=e["name"], version=e["from"])], None)
                      for e in self.order])
         self.restart(moved)

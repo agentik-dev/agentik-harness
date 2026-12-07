@@ -15,6 +15,7 @@ from agentik_harness.band import patch_meter, read_meter
 from agentik_harness.cli import HARNESS_ONLY_SUMMARIES, HARNESS_ONLY_VERBS, _insert_passthrough_separator
 from agentik_harness.hooks import handle_hook_event
 from agentik_harness.session_loop import (
+    CLAUDE_PARK_PROMPT,
     HEADLESS_HOP_PROMPT,
     SessionSupervisor,
     bind_launch,
@@ -312,7 +313,11 @@ class SessionLoopTest(HarnessBase):
     def test_cli_passthrough_separator(self):
         self.assertEqual(
             _insert_passthrough_separator(["session", "--auto-rotate", "--quiet-seconds", "5", "--model", "pro"]),
-            ["session", "--auto-rotate", "--quiet-seconds", "5", "--", "--model", "pro"],
+            ["session", "--auto-rotate", "--quiet-seconds", "5", "--model", "pro"],
+        )
+        self.assertEqual(
+            _insert_passthrough_separator(["session", "--auto-rotate", "--model", "pro", "--mode", "plan"]),
+            ["session", "--auto-rotate", "--model", "pro", "--", "--mode", "plan"],
         )
         self.assertEqual(_insert_passthrough_separator(["session", "--", "-r", "x"]), ["session", "--", "-r", "x"])
         self.assertEqual(_insert_passthrough_separator(["session", "--headless"]), ["session", "--headless"])
@@ -515,3 +520,81 @@ class SessionLoopTest(HarnessBase):
         s3 = self.sup([])
         self.assertEqual(s3.run(), 0)
         self.assertEqual(self.calls()[1]["argv"], ["-r", "conv-d"])
+
+    def test_session_ergonomic_flags_profile_model_prompt_and_park(self):
+        stubs = os.path.join(self.tmp, "erg-stubs")
+        os.makedirs(stubs, exist_ok=True)
+        call_log = os.path.join(self.tmp, "erg-calls.jsonl")
+
+        def write_stub(name):
+            p = os.path.join(stubs, name)
+            self.write(
+                p,
+                "#!%s\nimport json, sys\n"
+                "open(%r, 'a').write(json.dumps({'bin': %r, 'argv': sys.argv[1:]}) + '\\n')\n"
+                % (sys.executable, call_log, name),
+            )
+            os.chmod(p, 0o755)
+            return p
+
+        write_stub("claude")
+        write_stub("auggie")
+        os.environ["PATH"] = stubs + os.pathsep + "/usr/bin:/bin"
+
+        # Direct claude fallback (no agentik-session yet)
+        rc0, _, err0 = self.run_cli(
+            "session", "--host", "claude", "--profile", "orchestrator-opus", "--model", "opus", "--park",
+        )
+        self.assertEqual(rc0, 0, err0)
+
+        # With agentik-session on PATH
+        write_stub("agentik-session")
+        self.assertEqual(
+            self.run_cli("session", "--host", "claude", "--profile", "orchestrator-opus", "--model", "opus", "--park")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("session", "--host", "claude", "--profile", "orchestrator", "--park")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("session", "--host", "claude", "--profile", "orchestrator-opus", "--park", "-i", "custom task")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("session", "--host", "claude", "-m", "opus", "--", "fix bug")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("session", "--host", "claude", "--model", "opus", "--", "--rejoin", "--", "--effort", "high", "go")[0],
+            0,
+        )
+        self.assertEqual(
+            self.run_cli("session", "--host", "auggie", "-m", "sonnet", "-i", "review diff")[0],
+            0,
+        )
+
+        with open(call_log, encoding="utf-8") as fh:
+            dispatched = [json.loads(ln) for ln in fh if ln.strip()]
+        self.assertEqual(
+            dispatched,
+            [
+                {"bin": "claude", "argv": ["--model", "opus", CLAUDE_PARK_PROMPT]},
+                {"bin": "agentik-session", "argv": ["run", "--profile", "orchestrator-opus", "--", "--model", "opus", CLAUDE_PARK_PROMPT]},
+                {"bin": "agentik-session", "argv": ["run", "--profile", "orchestrator", "--", CLAUDE_PARK_PROMPT]},
+                {"bin": "agentik-session", "argv": ["run", "--profile", "orchestrator-opus", "--", "custom task"]},
+                {"bin": "agentik-session", "argv": ["run", "--", "--model", "opus", "fix bug"]},
+                {"bin": "agentik-session", "argv": ["run", "--rejoin", "--", "--model", "opus", "--effort", "high", "go"]},
+                {"bin": "auggie", "argv": ["--model", "sonnet", "review diff"]},
+            ],
+        )
+
+        # Antigravity host passes --model and -i cleanly
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        self.set_plan([{"cid": "conv-erg", "exit": 0}])
+        rc_agy, _, err_agy = self.run_cli(
+            "session", "--host", "agy", "--agy", self.agy, "-m", "pro", "-i", "orient first",
+        )
+        self.assertEqual(rc_agy, 0, err_agy)
+        self.assertEqual(self.calls()[0]["argv"], ["--model", "pro", "-i", "orient first"])

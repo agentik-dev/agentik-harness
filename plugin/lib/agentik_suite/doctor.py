@@ -795,6 +795,8 @@ def screen(cmd, groups, failed, warned, total, entries=()):
         apply.path_close(t, plan.PROFILE_LINE)
     elif hint:
         t.hint("hint.doctor.next", command=hint)
+    elif not failed:
+        apply.workflow_guidance(t)
 
 
 def read(cmd, at=None, hosts=None):

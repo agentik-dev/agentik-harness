@@ -168,11 +168,23 @@ description: Manage Agentik session handoffs, status bar context metering under 
 
 # Agentik Session & Context Management
 
-1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
-2. **One Designer/Coordinator per project tree.** Keep one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), delegating parallel implementation tasks to child `/swarm` workers or a `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs in the same tree.
-3. **Keep Coordinator turns thin (`< 3K` tokens).** Delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- make check`) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words so Coordinator turns stay below `3,000` tokens.
-4. **Maintain a concise session handoff.** Open structured sessions with `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) covering `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`, and check `agentik harness band` against the active spec and task list (`HANDOFF.md`).
-5. **Rotate cleanly without compaction.** At `CHECKPOINT` (280K tokens), finish the active task cleanly and refresh the session handoff. At `RESPAWN` (315K tokens), the `Stop` hook runs one latched handoff turn: cancel open `schedule` timers, commit any tracked handoff file by explicit path, and run:
+1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. Use `--profile <name>` (on Claude Code, passes `--profile <name>` to `agentik-session run`), `-m`/`--model <model>`, `-i`/`--prompt <prompt>`, and `--park` (for `orchestrator-opus` / `orchestrator`, summarizes the current branch and `HANDOFF.md` and waits at the prompt instead of auto-executing `Next act`):
+   ```sh
+   agentik harness session
+   agentik harness session --host claude --profile orchestrator-opus --park
+   agentik harness session --host agy --model pro
+   ```
+   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
+2. **Non-interactive tasks and live monitoring.** Run one-shot tasks across subscription, API, or local lanes with `agentik harness exec`, and monitor all active sessions and quota windows with `agentik observer`:
+   ```sh
+   agentik harness exec --host claude --model opus -- "<prompt>"
+   agentik observer watch
+   agentik observer inspect
+   ```
+3. **One Designer/Coordinator per project tree.** Keep one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), delegating parallel implementation tasks to child `/swarm` workers or a `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs in the same tree.
+4. **Keep Coordinator turns thin (`< 3K` tokens).** Delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- make check`) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words so Coordinator turns stay below `3,000` tokens.
+5. **Maintain a concise session handoff.** Open structured sessions with `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) covering `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`, and check `agentik harness band` against the active spec and task list (`HANDOFF.md`).
+6. **Rotate cleanly without compaction.** At `CHECKPOINT` (280K tokens), finish the active task cleanly and refresh the session handoff. At `RESPAWN` (315K tokens), the `Stop` hook runs one latched handoff turn: cancel open `schedule` timers, commit any tracked handoff file by explicit path, and run:
    ```sh
    agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
    ```

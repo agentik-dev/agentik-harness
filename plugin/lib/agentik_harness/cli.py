@@ -262,6 +262,22 @@ def build_parser():
         help="target host (default: $AGENTIK_HOST, then defaults.host in config, else auto)",
     )
     p_sess.add_argument(
+        "--profile", default=None, metavar="NAME",
+        help="session profile for claude (for example orchestrator-opus)",
+    )
+    p_sess.add_argument(
+        "-m", "--model", default=None, metavar="MODEL",
+        help="model override passed cleanly to the target host",
+    )
+    p_sess.add_argument(
+        "-i", "--prompt", default=None, metavar="PROMPT",
+        help="initial interactive prompt passed cleanly to the target host",
+    )
+    p_sess.add_argument(
+        "--park", action="store_true",
+        help="on claude orchestrator profiles without an explicit prompt, summarize branch/HANDOFF and wait",
+    )
+    p_sess.add_argument(
         "--exec", dest="exec_reattach", action="store_true",
         help="replace this wrapper process via execvp when starting or reattaching",
     )
@@ -328,12 +344,12 @@ def _first_positional(argv):
 def _insert_passthrough_separator(argv):
     """For `session` (`start`) and `run-bounded`, put `--` before the first host/command word.
 
-    So `agentik harness session --model pro` passes `--model pro` to the host CLI rather
+    So `agentik harness session --mode plan` passes `--mode plan` to the host CLI rather
     than failing as an unknown wrapper option.
     """
     sess_own = (
-        {"--auto-rotate", "--headless", "--exec", "--harness-help", "-h", "--help"},
-        {"--host", "--quiet-seconds", "--max-rotations", "--agy"},
+        {"--auto-rotate", "--headless", "--exec", "--harness-help", "--park", "-h", "--help"},
+        {"--host", "--quiet-seconds", "--max-rotations", "--agy", "--profile", "-m", "--model", "-i", "--prompt"},
     )
     own = {
         "session": sess_own,

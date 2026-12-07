@@ -910,7 +910,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("Claude Sonnet 5.5", rl_line)
         self.assertIn("335k/400k (84% CHECKPOINT)", rl_line)
         self.assertIn("band steady (5h 14% · wk 22%, 3h00m)", rl_line)
-        self.assertIn("obs 1 waiting on you", rl_line)
+        self.assertIn("obs \u23f81", rl_line)
 
     def test_statusline_auggie_host_and_hooks(self):
         aug_payload = {
@@ -1013,6 +1013,125 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertTrue(any("agentik-harness hook --host auggie PreToolUse" in c for c in pre_cmds))
         res_a2 = sync_targets(host="auggie", repos=[self.repo], env=env)
         self.assertEqual(res_a2["actions"][0]["status"], "fresh")
+
+    def test_statusline_observer_alert_glyphs_counts_regex_and_ascii_fallback(self):
+        import io
+        import unicodedata
+        from agentik_harness.agy_assets import render_agy_plugin_files
+        from agentik_harness.doctor import cmd_doctor
+        from agentik_harness.yaml_lite import DEFAULT_PREFERENCES
+
+        obs_dir = os.path.join(self.state, "agentik-observer")
+        os.makedirs(obs_dir, exist_ok=True)
+        hpath = os.path.join(obs_dir, "headline.json")
+        now = 1796533200.0
+        base_payload = {
+            "cwd": self.repo,
+            "conversation_id": "conv-obs-1",
+            "model": {"id": "gemini-4-carbon-high", "display_name": "Gemini 4 Carbon (High)"},
+            "context_window": {"current_usage": {"input_tokens": 50000}},
+            "subagents": [{"name": "r1", "status": "running"}],
+            "task_count": 2,
+        }
+
+        # 1. Structured counts from observer 0.9.0
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "line": "8 sessions; 4 wait on you, 1 open question; first: sample-hq",
+                "counts": {
+                    "sessions": 8,
+                    "stuck": 0,
+                    "limited": 0,
+                    "waiting": 4,
+                    "helpers": 2,
+                    "questions": 1,
+                    "first_repo": "sample-hq",
+                },
+            }),
+        )
+        os.utime(hpath, (now, now))
+        line_struct = render_statusline(base_payload, color=False, now=now)
+        self.assertIn("obs \u25c98 \u23f84 \u26961 \u2192 sample-hq", line_struct)
+        self.assertNotIn("\u29d6", line_struct)
+        for ch in line_struct:
+            self.assertNotIn(unicodedata.east_asian_width(ch), ("W", "F"))
+
+        # 2. Helpers shown only when no stuck/waiting
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "counts": {
+                    "sessions": 3,
+                    "stuck": 0,
+                    "limited": 0,
+                    "waiting": 0,
+                    "helpers": 2,
+                    "questions": 0,
+                    "first_repo": "harness",
+                },
+            }),
+        )
+        os.utime(hpath, (now, now))
+        self.assertIn("obs \u25c93 \u29d62 \u2192 harness", render_statusline(base_payload, color=False, now=now))
+
+        # 3. Legacy prose fallback (no counts key) + zero mid-word truncation
+        self.write(
+            hpath,
+            json.dumps({
+                "v": 1,
+                "at": now,
+                "fresh_s": 300,
+                "waits": True,
+                "line": "8 sessions; 1 stuck, 4 wait on you, 1 open question; first: sample-hq",
+            }),
+        )
+        os.utime(hpath, (now, now))
+        line_prose = render_statusline(base_payload, color=False, now=now)
+        self.assertIn("obs \u25c98 \u27171 \u23f84 \u26961 \u2192 sample-hq", line_prose)
+        self.assertNotIn("firs", line_prose.replace("sample-hq", ""))
+
+        # 4. ASCII fallback for TERM=dumb and LC_ALL=C
+        for extra_env in ({"TERM": "dumb"}, {"LC_ALL": "C"}):
+            env = dict(os.environ, **extra_env)
+            ascii_line = render_statusline(base_payload, color=False, env=env, now=now)
+            self.assertIn("obs 8s x1 !4 ?1 -> sample-hq", ascii_line)
+
+        # 5. Tight-width counter compaction (Unicode and ASCII)
+        tight_payload = dict(base_payload, terminal_width=100)
+        tight_line = render_statusline(tight_payload, color=False, now=now)
+        self.assertIn("\u29d61/2", tight_line)
+        self.assertIn("\u26961", tight_line)
+        tight_ascii = render_statusline(
+            tight_payload, color=False, env=dict(os.environ, TERM="dumb"), now=now
+        )
+        self.assertIn("h1/2", tight_ascii)
+        self.assertIn("q1", tight_ascii)
+
+        # 6. Skill template and harness doctor guidance
+        session_md = render_agy_plugin_files(DEFAULT_PREFERENCES)["skills/session/SKILL.md"]
+        self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", session_md)
+        self.assertIn("agentik harness exec", session_md)
+        self.assertIn("agentik observer watch", session_md)
+        self.assertIn("agentik observer inspect", session_md)
+
+        doc_out, doc_err = io.StringIO(), io.StringIO()
+        doc_args = type("Args", (), {"json": False})()
+        rc_doc = cmd_doctor(doc_args, doc_out, doc_err)
+        self.assertEqual(rc_doc, 0)
+        doc_txt = doc_out.getvalue()
+        self.assertIn("agentik harness session", doc_txt)
+        self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", doc_txt)
+        self.assertIn('agentik harness exec --host claude --model opus -- "<prompt>"', doc_txt)
+        self.assertIn("agentik observer watch", doc_txt)
 
 
 if __name__ == "__main__":

@@ -200,6 +200,8 @@ class RespawnHandoverTest(HarnessBase):
         succ = read_meter(SUCC)
         self.assertEqual(succ["predecessor_cid"], PRED)
         self.assertEqual(succ["workspace"], self.repo)
+        self.assertEqual(succ["handover_path"], path)
+        self.assertEqual(succ["tags"], ["agentik", "respawn"])
         self.assertEqual(succ["model"], "Gemini 4 Carbon")
         self.assertEqual(succ["handover_state"], "none")
         self.assertEqual(succ["session_mode"], "interactive")
@@ -396,3 +398,58 @@ class RespawnHandoverTest(HarnessBase):
         line = render_statusline(payload, color=False, now=1796533200.0)
         self.assertIn("HANDED -> agy -r %s" % SUCC[:8], line)
         self.assertNotIn("Gemini 4 Carbon", line)
+
+    def test_respawn_seeds_clean_workspace_from_predecessor_or_charter_when_cwd_is_plugin_dir(self):
+        self.live_env()
+        os.makedirs(self.plugin_dir, exist_ok=True)
+        os.environ["PWD"] = self.plugin_dir
+        os.environ["AGENTIK_INTERACTIVE_WRAPPER"] = "1"
+        path = self.write_handover()
+        patch_meter(PRED, {"workspace": self.repo, "model": "pro"})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("type /exit (or Ctrl+D twice) to switch this terminal tab to %s" % SUCC, out)
+        succ = read_meter(SUCC)
+        self.assertEqual(succ["workspace"], self.repo)
+        self.assertEqual(succ["handover_path"], path)
+        self.assertEqual(succ["tags"], ["agentik", "respawn"])
+
+        # Charter git root also wins when predecessor meter has no workspace and PWD is ~/.gemini/...
+        pred2 = "pred-charter-2"
+        succ2 = "succ-charter-2"
+        os.environ["ANTIGRAVITY_CONVERSATION_ID"] = pred2
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid=succ2)):
+            rc2, _, err2 = self.run_cli("respawn", "--charter", self.charter)
+        self.assertEqual(rc2, 0, err2)
+        succ2_m = read_meter(succ2)
+        self.assertEqual(succ2_m["workspace"], self.repo)
+        self.assertEqual(succ2_m["handover_path"], os.path.abspath(self.charter))
+        self.assertEqual(succ2_m["tags"], ["agentik", "respawn"])
+
+    def test_statusline_detects_500k_native_compaction_drop_with_sticky_respawn_mark(self):
+        cid = "conv-compact-1"
+        p1 = self._status_payload(cid)
+        p1["context_window"] = {"current_usage": {"input_tokens": 495000, "output_tokens": 5000}}
+        line1 = render_statusline(p1, color=False, now=1796533200.0)
+        self.assertIn("500k/350k (143% RESPAWN)", line1)
+        self.assertNotIn("compacted_count", read_meter(cid))
+
+        # Engine compacts context down to 32k without a successor_cid -> compacted_count = 1, sticky RESPAWN
+        p2 = self._status_payload(cid)
+        p2["context_window"] = {"current_usage": {"input_tokens": 31000, "output_tokens": 1000}}
+        line2 = render_statusline(p2, color=False, now=1796533260.0)
+        self.assertIn("32k/350k (9% RESPAWN)", line2)
+        m2 = read_meter(cid)
+        self.assertEqual(m2["compacted_count"], 1)
+        self.assertEqual(m2["pre_compaction_tokens"], 500000)
+        self.assertEqual(m2["mark"], "RESPAWN")
+
+        # Subsequent turn at 90k stays sticky RESPAWN because compacted_count > 0
+        p3 = self._status_payload(cid)
+        p3["context_window"] = {"current_usage": {"input_tokens": 89000, "output_tokens": 1000}}
+        line3 = render_statusline(p3, color=False, now=1796533320.0)
+        self.assertIn("90k/350k (26% RESPAWN)", line3)
+        self.assertEqual(read_meter(cid)["mark"], "RESPAWN")
+        self.assertEqual(read_meter(cid)["compacted_count"], 1)

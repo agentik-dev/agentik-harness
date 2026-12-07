@@ -28,6 +28,7 @@ NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?\Z")
 REFUSED = "&*|>!%@`"
 WATCHER_FIELDS = ("match", "start", "beat", "writer")
 KINDS = ("hq",)
+HOST_DEFAULTS = ("auto", "agy", "claude", "auggie")
 PLUGIN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 SELF = ("suite", "harness")
 
@@ -236,8 +237,19 @@ def resolve(env, cwd, summaries):
     lines_by_tool, found = _sources(env, user, tree, lines)
     warnings.extend(found)
     for key in tree:
-        if key not in ("checkouts", "watchers", "sources"):
+        if key not in ("checkouts", "watchers", "sources", "defaults"):
             warnings.append({"path": user, "line": lines[key], "key": key, "reason": "unknown"})
+    defaults_blk = tree.get("defaults")
+    if defaults_blk is not None:
+        if not isinstance(defaults_blk, dict):
+            raise _at(Fault(lines["defaults"], "defaults is not a mapping"), user)
+        for dkey, dval in defaults_blk.items():
+            dpath = "defaults." + dkey
+            if dkey != "host":
+                warnings.append({"path": user, "line": lines.get(dpath), "key": dpath, "reason": "unknown"})
+            elif dval is not None and str(dval).strip().lower() not in HOST_DEFAULTS:
+                warnings.append({"path": user, "line": lines.get(dpath), "key": dpath,
+                                 "reason": "choice", "value": dval})
     checkouts = tree.get("checkouts")
     if checkouts is not None and not isinstance(checkouts, list):
         raise _at(Fault(lines["checkouts"], "checkouts is not a flat list of paths"), user)

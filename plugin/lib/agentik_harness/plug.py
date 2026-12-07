@@ -6,7 +6,11 @@ import os
 from . import VERSION
 from .sync import default_agy_plugin_dir
 from .vocabulary import discover_vocabulary
-from .yaml_lite import load_merged_preferences
+from .yaml_lite import (
+    HOST_CONFIG_CHOICES,
+    configured_default_host,
+    load_merged_preferences,
+)
 
 __all__ = ["cmd_describe", "config_object", "describe_object"]
 
@@ -50,6 +54,7 @@ READS = [
 ]
 
 SUMMARIES = {
+    "defaults.host": "Default host for agentik harness session (auto, agy, claude, or auggie).",
     "context.ceiling_tokens": "The token ceiling on Antigravity 1M context windows before clean charter respawn.",
     "alignment.max_parallel_workers": "Default maximum active builder subagents per sitting.",
     "alignment.cutoff_severity": "Lowest severity built in active runs before deferring to NICE_TO_HAVE.md.",
@@ -83,13 +88,13 @@ def describe_object():
     }
 
 
-def _make_setting(key, value, default, stype, layer="default", path=None):
+def _make_setting(key, value, default, stype, layer="default", path=None, choices=None):
     return {
         "key": key,
         "value": value,
         "default": default,
         "type": stype,
-        "choices": None,
+        "choices": choices,
         "summary": SUMMARIES[key],
         "source": {"layer": layer, "path": path, "line": None},
         "change": {
@@ -97,7 +102,7 @@ def _make_setting(key, value, default, stype, layer="default", path=None):
             "command": None if path else "agentik harness sync",
             "path": path,
             "block": "%s: %s" % (key.split(".")[-1], json.dumps(value)) if path else None,
-            "note": "Edit preferences.yaml or .agentik/config.yaml, then run `agentik harness sync`.",
+            "note": "Edit ~/.config/agentik/config.yaml, preferences.yaml, or .agentik/config.yaml, then run `agentik harness sync`.",
         },
         "live": True,
         "values": [] if value is None else [{"layer": layer, "value": value}],
@@ -128,7 +133,28 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
 
     vpath = discover_vocabulary(cwd, env=env)
     pdir = default_agy_plugin_dir(env)
+    default_host = configured_default_host(prefs)
+    host_warnings = []
+    if default_host not in HOST_CONFIG_CHOICES:
+        host_warnings.append({
+            "path": active_path,
+            "line": None,
+            "key": "defaults.host",
+            "reason": "choice",
+            "value": default_host,
+        })
+    host_layer = active_layer if default_host != "auto" else "default"
+    host_path = active_path if default_host != "auto" else None
     rows = [
+        _make_setting(
+            "defaults.host",
+            default_host,
+            "auto",
+            "choice",
+            host_layer,
+            host_path,
+            choices=list(HOST_CONFIG_CHOICES),
+        ),
         _make_setting(
             "context.ceiling_tokens",
             int((prefs.get("context") or {}).get("ceiling_tokens", 350000)),
@@ -189,7 +215,7 @@ def config_object(key=None, cwd=None, env=None, summaries=None):
         "tool": TOOL,
         "layers": merged_layers,
         "settings": rows,
-        "warnings": list(suite_body["warnings"]),
+        "warnings": host_warnings + list(suite_body["warnings"]),
     }
 
 

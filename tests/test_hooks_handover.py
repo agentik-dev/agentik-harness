@@ -552,3 +552,60 @@ class SwarmWorkerTest(HookHandoverBase):
         self.assertTrue(hooks._is_board_message(board_note(2)))
         self.assertTrue(hooks._is_board_message(
             "[board] the latest message is #21 (you have read up to #20). Read anything you missed."))
+
+    def test_wrapper_notices_and_dotdir_workspace_protection_and_process_metadata(self):
+        # 1. Interactive wrapper surfaces 1-line /exit (or Ctrl+D twice) prompt in Stop and callout
+        self.seed("conv-wrap", tokens=320000)
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            stop_resp = self.stop("conv-wrap")
+            self.assertEqual(stop_resp["decision"], "continue")
+            self.assertIn("type /exit (or Ctrl+D twice) to switch this terminal tab in place", stop_resp["reason"])
+            patch_meter("conv-wrap", {"handover_state": "completed", "successor_cid": SUCC})
+            pre_resp = self.pre_invocation("conv-wrap")
+            md = pre_resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn("type `/exit` (or `Ctrl+D` twice) to switch this terminal tab in place", md)
+            self.assertIn(SUCC, md)
+
+        # 2. Hooks and statusline NEVER record ~/.gemini, ~/.claude, ~/.local, or ~/.config as workspace
+        parent_cid = "conv-coord-parent"
+        patch_meter(parent_cid, {"workspace": self.repo})
+        dotdirs = [
+            self.plugin_dir,
+            os.path.join(self.home, ".claude", "plugins", "cache"),
+            os.path.join(self.home, ".local", "share", "agentik-harness"),
+            os.path.join(self.config, "agentik"),
+        ]
+        for d in dotdirs:
+            os.makedirs(d, exist_ok=True)
+        cwd_saved = os.getcwd()
+        os.chdir(self.plugin_dir)
+        self.addCleanup(os.chdir, cwd_saved)
+        os.environ["PWD"] = self.plugin_dir
+        os.environ["AGENTIK_LAUNCH_ID"] = "11112222-3333-4444-8888-99990000aaaa"
+
+        # Child subagent inherits parent_cid workspace even when cwd is ~/.gemini/...
+        handle_hook_event(
+            "SessionStart",
+            {
+                "conversationId": "conv-child-sub",
+                "parentConversationId": parent_cid,
+                "cwd": self.plugin_dir,
+                "agyPid": 7777,
+            },
+            host="agy",
+        )
+        child_m = read_meter("conv-child-sub")
+        self.assertEqual(child_m["workspace"], self.repo)
+        self.assertEqual(child_m["parent_cid"], parent_cid)
+        self.assertEqual(child_m["agy_pid"], 7777)
+        self.assertEqual(child_m["launch_id"], "11112222-3333-4444-8888-99990000aaaa")
+
+        # Orphan conversation started inside dotdirs with no repo anywhere gets "" workspace, never dotdir
+        for idx, bad_dir in enumerate(dotdirs):
+            orphan_cid = "conv-orphan-%d" % idx
+            handle_hook_event(
+                "PreInvocation",
+                {"conversationId": orphan_cid, "cwd": bad_dir},
+                host="agy",
+            )
+            self.assertEqual(read_meter(orphan_cid)["workspace"], "")

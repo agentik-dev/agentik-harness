@@ -24,7 +24,11 @@ import time
 
 from .band import (
     collect_band_snapshot,
+    extract_agy_pid,
+    extract_launch_id,
+    extract_parent_cid,
     format_band_markdown,
+    is_interactive_wrapper,
     modify_meter,
     parse_iso_epoch,
     patch_meter,
@@ -37,7 +41,7 @@ from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
 from .statusline import render_statusline
 from .vocabulary import check_files, check_text, discover_vocabulary, load_vocabulary_spec
-from .yaml_lite import find_git_top, load_merged_preferences
+from .yaml_lite import load_merged_preferences, resolve_clean_workspace
 
 __all__ = [
     "build_handover_instruction",
@@ -75,21 +79,33 @@ def _save_meter_notifications(conversation_id, band_name, mark_name, env=None):
     )
 
 
-def _resolve_hook_workspace(payload):
+def _resolve_hook_workspace(payload, env=None):
+    payload = payload if isinstance(payload, dict) else {}
+    ws = payload.get("workspace") if isinstance(payload.get("workspace"), dict) else {}
     cands = [
+        ws.get("project_dir"),
+        ws.get("current_dir"),
         payload.get("cwd"),
         payload.get("workspace_root"),
         payload.get("workspaceRoot"),
     ] + list(payload.get("workspacePaths") or [])
-    for c in cands:
-        if c and isinstance(c, str):
-            top = find_git_top(c)
-            if top:
-                return top
-    for c in cands:
-        if c and isinstance(c, str):
-            return c
-    return os.getcwd()
+    fallbacks = []
+    cid = str(payload.get("conversationId") or payload.get("conversation_id") or "")
+    if cid and valid_conversation_id(cid) and cid != "local":
+        cur_meter = read_meter(cid, env=env)
+        if cur_meter and cur_meter.get("workspace"):
+            fallbacks.append(cur_meter["workspace"])
+        parent_from_meter = (cur_meter or {}).get("parent_cid")
+        if parent_from_meter and valid_conversation_id(parent_from_meter):
+            pmeter = read_meter(parent_from_meter, env=env)
+            if pmeter and pmeter.get("workspace"):
+                fallbacks.append(pmeter["workspace"])
+    pcid = extract_parent_cid(payload)
+    if pcid:
+        pmeter = read_meter(pcid, env=env)
+        if pmeter and pmeter.get("workspace"):
+            fallbacks.append(pmeter["workspace"])
+    return resolve_clean_workspace(cands, env=env, fallback_workspaces=fallbacks)
 
 
 def _extract_payload_model(payload):
@@ -287,9 +303,16 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
     cmd += " --mode %s" % mode
     steps.append("Run `%s`." % cmd)
     if mode == "interactive":
-        steps.append(
-            "Reply with the attach line it prints (`cd <repo> && agy -r <successor>`) and stop."
-        )
+        if is_interactive_wrapper(env):
+            steps.append(
+                "Reply with one line telling the owner `Handover ready (<successor8>): type /exit "
+                "(or Ctrl+D twice) to switch this terminal tab in place to <successor>` alongside "
+                "the fallback `cd <repo> && agy -r <successor>` command it prints, and stop."
+            )
+        else:
+            steps.append(
+                "Reply with the attach line it prints (`cd <repo> && agy -r <successor>`) and stop."
+            )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
     lines.extend("%d. %s" % (i, s) for i, s in enumerate(steps, 1))
@@ -383,12 +406,19 @@ def _is_swarm_worker(cid, transcript_path, meter, env=None):
     return False
 
 
-def _handover_callout(meter, workspace):
+def _handover_callout(meter, workspace, env=None):
     succ = str(meter.get("successor_cid") or "")
     if succ:
+        ws_target = meter.get("workspace") or workspace or "."
+        if is_interactive_wrapper(env):
+            return (
+                "\n\n**Handover ready (`%s`)**: type `/exit` (or `Ctrl+D` twice) to switch this "
+                "terminal tab in place to `%s` (fallback: `cd %s && agy -r %s`)."
+                % (succ[:8], succ, shlex.quote(ws_target), succ)
+            )
         return (
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
-            "cd %s && agy -r %s\n```" % (succ, shlex.quote(meter.get("workspace") or workspace), succ)
+            "cd %s && agy -r %s\n```" % (succ, shlex.quote(ws_target), succ)
         )
     if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
         return (
@@ -445,9 +475,16 @@ def _swarm_notices(cid, meter, ctx_cfg, event, env=None):
 
 def _handle_session_or_pre_invocation(event, payload, env=None):
     env = os.environ if env is None else env
-    cwd = _resolve_hook_workspace(payload)
+    cwd = _resolve_hook_workspace(payload, env=env)
+    try:
+        pref_cwd = cwd or os.getcwd()
+    except OSError:
+        pref_cwd = "."
     cid = payload.get("conversationId") or "local"
     tpath = payload.get("transcriptPath")
+    agy_pid = extract_agy_pid(payload)
+    launch_id = extract_launch_id(env)
+    parent_cid = extract_parent_cid(payload)
     snap = collect_band_snapshot(
         cwd=cwd,
         refresh=(event == "SessionStart"),
@@ -455,27 +492,40 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
         transcript_path=tpath,
         env=env,
         model=_extract_payload_model(payload),
+        agy_pid=agy_pid,
+        launch_id=launch_id,
+        parent_cid=parent_cid,
     )
     banner = format_band_markdown(snap)
     band_info = snap["band"]
     ctx_info = snap["context"]
     band_name = band_info["band"]
     mark_name = ctx_info.get("mark", "OK")
-    prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     # Sessions that predate 0.2.3 get started_at_epoch here, at their first hook after the
     # upgrade; charters edited earlier in such a session do not count as fresh (a
     # `.hygiene-live` chain still does).
-    if cid != "local" and not ctx_info.get("started_at_epoch"):
-        patch_meter(cid, {"started_at_epoch": round(time.time(), 3)}, env=env, create=False)
-    if env.get("AGENTIK_LAUNCH_ID"):
-        bind_launch(cid, workspace=cwd, env=env)
+    if cid != "local" and valid_conversation_id(cid):
+        meta_patch = {}
+        if not ctx_info.get("started_at_epoch"):
+            meta_patch["started_at_epoch"] = round(time.time(), 3)
+        if agy_pid is not None and ctx_info.get("agy_pid") != agy_pid:
+            meta_patch["agy_pid"] = agy_pid
+        if launch_id and ctx_info.get("launch_id") != launch_id:
+            meta_patch["launch_id"] = launch_id
+        if parent_cid and ctx_info.get("parent_cid") != parent_cid:
+            meta_patch["parent_cid"] = parent_cid
+        if meta_patch:
+            ctx_info = patch_meter(cid, meta_patch, env=env, create=True) or ctx_info
+    if launch_id:
+        bind_launch(cid, workspace=cwd, env=env, agy_pid=agy_pid)
 
     notices = []
     prev_band = ctx_info.get("last_notified_band", "steady")
     prev_mark = ctx_info.get("last_notified_mark", "OK")
     handover_state = str(ctx_info.get("handover_state") or "none")
-    callout = _handover_callout(ctx_info, cwd)
+    callout = _handover_callout(ctx_info, cwd, env=env)
     kind, step, created, content = _latest_input(tpath)
     if event == "PreInvocation" and kind == "user" and cid != "local":
         ukey = [step, created]
@@ -830,11 +880,18 @@ def _handle_stop(payload, env=None):
     before `continue` is returned, so a model that skips `respawn` never loops.
     """
     env = os.environ if env is None else env
-    cwd = _resolve_hook_workspace(payload)
+    cwd = _resolve_hook_workspace(payload, env=env)
+    try:
+        pref_cwd = cwd or os.getcwd()
+    except OSError:
+        pref_cwd = "."
     cid = payload.get("conversationId")
     tpath = payload.get("transcriptPath")
     if not cid or not valid_conversation_id(cid):
         return {"decision": "stop"}
+    agy_pid = extract_agy_pid(payload)
+    launch_id = extract_launch_id(env)
+    parent_cid = extract_parent_cid(payload)
     if tpath:
         collect_band_snapshot(
             cwd=cwd,
@@ -843,14 +900,27 @@ def _handle_stop(payload, env=None):
             transcript_path=tpath,
             env=env,
             model=_extract_payload_model(payload),
+            agy_pid=agy_pid,
+            launch_id=launch_id,
+            parent_cid=parent_cid,
         )
+    else:
+        meta_patch = {}
+        if agy_pid is not None:
+            meta_patch["agy_pid"] = agy_pid
+        if launch_id:
+            meta_patch["launch_id"] = launch_id
+        if parent_cid:
+            meta_patch["parent_cid"] = parent_cid
+        if meta_patch:
+            patch_meter(cid, meta_patch, env=env, create=False)
     if payload.get("continuationActive"):
         return {"decision": "stop"}
     meter = read_meter(cid, env) or {}
     if _is_swarm_worker(cid, tpath, meter, env):
         # Never auto-hand-over a /swarm worker: its board belongs to the coordinator.
         return {"decision": "stop"}
-    prefs, _ = load_merged_preferences(cwd=cwd, env=env)
+    prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}
     charter = resolve_handover_target(cwd, meter)
     fire, why = evaluate_stop_handover(payload, meter, ctx_cfg, env=env, charter=charter)
@@ -896,7 +966,7 @@ def handle_auggie_hook_event(event, payload, env=None):
     """Handle Auggie (`settings.json`) lifecycle events and emit the single-line status bar."""
     env = os.environ if env is None else env
     payload = dict(payload or {})
-    cwd = _resolve_hook_workspace(payload)
+    cwd = _resolve_hook_workspace(payload, env=env) or (payload.get("cwd") or os.getcwd())
 
     if event == "PreToolUse":
         tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}

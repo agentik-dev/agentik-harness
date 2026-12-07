@@ -11,8 +11,15 @@ import time
 import urllib.error
 import urllib.request
 
-from .band import patch_meter, read_meter, session_dir, state_dir, valid_conversation_id
-from .yaml_lite import find_git_top
+from .band import (
+    is_interactive_wrapper,
+    patch_meter,
+    read_meter,
+    session_dir,
+    state_dir,
+    valid_conversation_id,
+)
+from .yaml_lite import find_git_top, is_ignored_workspace_path
 
 __all__ = [
     "HANDOVER_HEADINGS",
@@ -363,17 +370,26 @@ def cmd_spawn(args, out, err):
     return 0
 
 
-def _respawn_repo(args, meter, env):
+def _respawn_repo(args, meter, env, charter=None):
     if getattr(args, "repo", None):
-        return os.path.abspath(args.repo)
-    cwd = env.get("PWD") if env.get("PWD") and os.path.isdir(env.get("PWD")) else os.getcwd()
-    top = find_git_top(cwd)
-    if top:
-        return top
+        explicit = os.path.abspath(args.repo)
+        return find_git_top(explicit) or explicit
+    if charter:
+        ctop = find_git_top(charter)
+        if ctop and not is_ignored_workspace_path(ctop, env):
+            return ctop
     ws = (meter or {}).get("workspace")
-    if ws and os.path.isdir(ws):
-        return ws
-    return cwd
+    if ws and os.path.isdir(ws) and not is_ignored_workspace_path(ws, env):
+        return find_git_top(ws) or ws
+    cwd = env.get("PWD") if env.get("PWD") and os.path.isdir(env.get("PWD")) else os.getcwd()
+    if cwd and not is_ignored_workspace_path(cwd, env):
+        top = find_git_top(cwd)
+        if top and not is_ignored_workspace_path(top, env):
+            return top
+        return cwd
+    if charter:
+        return os.path.dirname(os.path.abspath(charter))
+    return "."
 
 
 def _attach_command(repo, cid):
@@ -449,7 +465,7 @@ def cmd_respawn(args, out, err):
         return 2
 
     prior_succ = str((meter or {}).get("successor_cid") or "")
-    repo = _respawn_repo(args, meter, env)
+    repo = _respawn_repo(args, meter, env, charter=charter)
     if prior_succ and not getattr(args, "force", False):
         err.write(
             "respawn: %s already handed over to %s; attach to it, or pass --force to start "
@@ -557,18 +573,22 @@ def cmd_respawn(args, out, err):
         patch_meter(cid, {
             "handover_state": "completed",
             "successor_cid": new_cid,
+            "successor_attached_at": None,
             "handover_path": source_path,
             "handover_mode": mode,
             "handed_over_at": now,
             "fallback_command": None,
             "handover_error": None,
         }, env=env)
+    seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
     patch_meter(new_cid, {
         "predecessor_cid": cid,
-        "workspace": repo,
+        "workspace": seeded_ws,
+        "handover_path": source_path,
         "model": (meter or {}).get("model") or model,
         "handover_state": "none",
         "session_mode": mode,
+        "tags": ["agentik", "respawn"],
     }, env=env)
 
     attach = _attach_command(repo, new_cid)
@@ -583,6 +603,11 @@ def cmd_respawn(args, out, err):
     for w in warnings:
         err.write("respawn: warning: %s\n" % w)
     out.write("attach this terminal to the successor:\n    %s\n" % attach)
+    if is_interactive_wrapper(env):
+        out.write(
+            "in-tab wrapper: type /exit (or Ctrl+D twice) to switch this terminal tab to %s\n"
+            % new_cid
+        )
     return 0
 
 

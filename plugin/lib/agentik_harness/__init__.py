@@ -1,5 +1,5 @@
 """agentik_harness: declarative multi-host driver for Antigravity, Claude Code, and Auggie."""
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 
 __all__ = ["VERSION"]

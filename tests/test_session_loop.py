@@ -9,13 +9,17 @@ import termios
 import threading
 import time
 
-from agentik_harness.cli import _insert_passthrough_separator
+from unittest import mock
+
+from agentik_harness.band import patch_meter, read_meter
+from agentik_harness.cli import HARNESS_ONLY_SUMMARIES, HARNESS_ONLY_VERBS, _insert_passthrough_separator
 from agentik_harness.hooks import handle_hook_event
 from agentik_harness.session_loop import (
     HEADLESS_HOP_PROMPT,
     SessionSupervisor,
     bind_launch,
     launch_path,
+    resolve_session_host,
     strip_pinning_flags,
 )
 from agentik_harness.statusline import render_statusline
@@ -35,6 +39,7 @@ step = plan[min(n, len(plan) - 1)]
 with open(log, "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "launch": os.environ.get("AGENTIK_LAUNCH_ID"),
                          "sup": os.environ.get("AGENTIK_SUPERVISOR_PID"),
+                         "wrapper": os.environ.get("AGENTIK_INTERACTIVE_WRAPPER"),
                          "mode": os.environ.get("AGENTIK_SESSION_MODE")}) + "\n")
 base = os.path.join(os.environ["XDG_STATE_HOME"], "agentik-harness")
 cid = step.get("cid")
@@ -333,3 +338,139 @@ class SessionLoopTest(HarnessBase):
         os.environ["AGENTIK_LAUNCH_ID"] = "../../evil"
         self.assertIsNone(bind_launch("conv-x"))
         self.assertIsNone(launch_path("../../evil"))
+
+    def test_no_public_agy_verb_and_start_alias_works(self):
+        self.assertNotIn("agy", HARNESS_ONLY_SUMMARIES)
+        self.assertNotIn("agy", HARNESS_ONLY_VERBS)
+        self.assertIn("session", HARNESS_ONLY_SUMMARIES)
+        self.assertIn("start", HARNESS_ONLY_VERBS)
+        rc_d, out_d, _ = self.run_cli("describe", "--json")
+        self.assertEqual(rc_d, 0)
+        verb_names = [v["name"] for v in json.loads(out_d)["verbs"]]
+        self.assertIn("session", verb_names)
+        self.assertNotIn("agy", verb_names)
+
+        rc_h, out_h, err_h = self.run_cli("session", "--harness-help")
+        self.assertEqual(rc_h, 0, err_h)
+        self.assertIn("--host", out_h)
+        self.assertIn("--exec", out_h)
+
+        self.set_plan([{"cid": "conv-start", "exit": 0}])
+        rc_s, _, err_s = self.run_cli("start", "--agy", self.agy, "--model", "pro")
+        self.assertEqual(rc_s, 0, err_s)
+        self.assertEqual(self.calls()[0]["argv"], ["--model", "pro"])
+        self.assertEqual(self.calls()[0]["wrapper"], "1")
+
+    def test_exec_reattach_and_meter_launch_id_binding_and_attached_guard(self):
+        # Bind only via meter.json launch_id (no launches/<id>.json file) and hop via --exec
+        s = self.sup(["--model", "pro", "-i", "init"], exec_reattach=True)
+        self.set_plan([{
+            "cid": "conv-m1",
+            "bind": False,
+            "successor": "conv-m2",
+            "meter": {"launch_id": s.launch_id, "workspace": self.repo},
+            "exit": 0,
+        }])
+
+        exec_calls = []
+
+        def fake_execvp(exe, argv):
+            exec_calls.append((exe, list(argv), dict(os.environ)))
+
+        with mock.patch("agentik_harness.session_loop.os.execvp", side_effect=fake_execvp):
+            rc = s.run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(exec_calls), 1)
+        self.assertEqual(exec_calls[0][0], self.agy)
+        self.assertEqual(exec_calls[0][1], [self.agy, "--model", "pro", "-r", "conv-m2"])
+        self.assertEqual(exec_calls[0][2].get("AGENTIK_LAUNCH_ID"), s.launch_id)
+        self.assertNotIn("AGENTIK_INTERACTIVE_WRAPPER", exec_calls[0][2])
+        self.assertIsNotNone(read_meter("conv-m1").get("successor_attached_at"))
+
+        # Already-attached successor_cid is not re-attached again on later exit
+        self.set_plan([{"exit": 0}])
+        s2 = self.sup(["-r", "conv-m1"])
+        self.assertEqual(s2.run(), 0)
+        self.assertEqual(self.calls()[-1]["argv"], ["-r", "conv-m1"])
+
+    def test_host_resolution_defaults_host_env_flag_and_dispatch(self):
+        stubs = os.path.join(self.tmp, "host-stubs")
+        os.makedirs(stubs, exist_ok=True)
+        call_log = os.path.join(self.tmp, "host-calls.jsonl")
+
+        def write_stub(name):
+            p = os.path.join(stubs, name)
+            self.write(
+                p,
+                "#!%s\nimport json, sys\n"
+                "open(%r, 'a').write(json.dumps({'bin': %r, 'argv': sys.argv[1:]}) + '\\n')\n"
+                % (sys.executable, call_log, name),
+            )
+            os.chmod(p, 0o755)
+            return p
+
+        write_stub("claude")
+        write_stub("auggie")
+        os.environ["PATH"] = stubs + os.pathsep + "/usr/bin:/bin"
+
+        # 1. Auto-detects claude when only claude is on PATH
+        self.assertEqual(resolve_session_host(None, prefs={}, env=os.environ), ("claude", "auto"))
+
+        # 2. ~/.config/agentik/config.yaml `defaults.host: auggie` dispatches auggie
+        user_cfg = os.path.join(self.config, "agentik", "config.yaml")
+        self.write(user_cfg, "defaults:\n  host: auggie\n")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+        rc_a, _, err_a = self.run_cli("session", "--", "--print", "hi")
+        self.assertEqual(rc_a, 0, err_a)
+
+        # 3. Repo `.agentik/config.yaml` `defaults.host: claude` overrides user config;
+        # without `agentik-session` on PATH, calls `claude` directly
+        self.write(os.path.join(self.repo, ".agentik", "config.yaml"), "defaults:\n  host: claude\n")
+        rc_c1, _, err_c1 = self.run_cli("session", "--resume", "sid-1")
+        self.assertEqual(rc_c1, 0, err_c1)
+
+        # 4. With `agentik-session` on PATH, `claude` host delegates to `agentik-session run ...`
+        write_stub("agentik-session")
+        rc_c2, _, err_c2 = self.run_cli("session", "--resume", "sid-2")
+        self.assertEqual(rc_c2, 0, err_c2)
+
+        # 5. `$AGENTIK_HOST=auggie` overrides repo `defaults.host: claude`, and `--host claude`
+        # overrides `$AGENTIK_HOST`
+        with mock.patch.dict(os.environ, {"AGENTIK_HOST": "auggie"}):
+            rc_env, _, _ = self.run_cli("session", "--", "-q")
+            self.assertEqual(rc_env, 0)
+            rc_flg, _, _ = self.run_cli("session", "--host", "claude", "--resume", "sid-3")
+            self.assertEqual(rc_flg, 0)
+
+        # 6. `--host agy` runs the Antigravity TTY supervisor
+        self.set_plan([{"cid": "conv-flag-agy", "exit": 0}])
+        rc_agy, _, err_agy = self.run_cli("session", "--host", "agy", "--agy", self.agy, "--model", "pro")
+        self.assertEqual(rc_agy, 0, err_agy)
+
+        with open(call_log, encoding="utf-8") as fh:
+            dispatched = [json.loads(ln) for ln in fh if ln.strip()]
+        self.assertEqual(
+            dispatched,
+            [
+                {"bin": "auggie", "argv": ["--print", "hi"]},
+                {"bin": "claude", "argv": ["--resume", "sid-1"]},
+                {"bin": "agentik-session", "argv": ["run", "--resume", "sid-2"]},
+                {"bin": "auggie", "argv": ["-q"]},
+                {"bin": "agentik-session", "argv": ["run", "--resume", "sid-3"]},
+            ],
+        )
+
+        # 7. `describe config --json defaults.host` surfaces the configured repo value and choices
+        rc_cfg, out_cfg, err_cfg = self.run_cli("describe", "config", "--json", "defaults.host")
+        self.assertEqual(rc_cfg, 0, err_cfg)
+        srow = json.loads(out_cfg)["settings"][0]
+        self.assertEqual(srow["value"], "claude")
+        self.assertEqual(srow["choices"], ["auto", "agy", "claude", "auggie"])
+
+        # 8. Invalid `$AGENTIK_HOST` refuses cleanly with exit 2
+        with mock.patch.dict(os.environ, {"AGENTIK_HOST": "bogus"}):
+            rc_bad, _, err_bad = self.run_cli("session")
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("invalid $AGENTIK_HOST", err_bad)

@@ -219,7 +219,7 @@ class HostDetectionAndSetupTest(SuitePlaneBase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("Setup for hosts agy (dry run)", out)
         self.assertIn("./setup", err)
-        self.assertNotIn("claude", out.lower())
+        self.assertNotIn("claude", out.lower().replace(str(REPO_ROOT).lower(), ""))
 
         # 2. ./setup --dry-run --json reports hosts=['agy'] and zero blocked steps
         rc_j, out_j, err_j = self.run_exec(SETUP_SH, "--dry-run", "--json")

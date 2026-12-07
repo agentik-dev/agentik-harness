@@ -6,3 +6,4 @@ __pycache__/
 .agentik/config.local.yaml
 .claude/worktrees/
 .claude/settings.local.json
+.augment/

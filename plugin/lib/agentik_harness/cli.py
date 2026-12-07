@@ -137,6 +137,7 @@ def build_parser():
     p_sync.add_argument("--host", choices=("agy", "claude", "auggie", "all"), default="all")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--force", action="store_true", help="overwrite custom statusLine instead of preserving")
     p_sync.add_argument("--json", action="store_true")
     p_sync.add_argument("repos", nargs="*", metavar="REPO")
 

@@ -10,7 +10,12 @@ import unittest
 from unittest import mock
 
 from agentik_harness import VERSION
-from agentik_harness.band import collect_band_snapshot, read_auggie_usage
+from agentik_harness.band import (
+    _discover_auggie_bundle_endpoints,
+    _key_shape,
+    collect_band_snapshot,
+    read_auggie_usage,
+)
 from agentik_harness.cli import main as harness_main
 from agentik_harness.doctor import cmd_doctor as harness_cmd_doctor
 from agentik_harness.statusline import render_statusline
@@ -338,6 +343,192 @@ class TestUX15CliSurface(unittest.TestCase):
             # band snapshot with host=auggie and unavailable usage keeps bucket='auggie'
             snap = collect_band_snapshot(host="auggie", env=env, cwd=tmp)
             self.assertEqual(snap["band"]["bucket"], "auggie")
+
+    def test_sync_absolute_launcher_legacy_upgrade_and_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _clean_env(tmp)
+            cset = os.path.join(tmp, ".claude", "settings.json")
+            aset = os.path.join(tmp, ".augment", "settings.json")
+            os.makedirs(os.path.dirname(cset), exist_ok=True)
+            expected_bin = os.path.join(os.path.abspath(tmp), ".local", "bin", "agentik-harness")
+            expected_cmd = "%s statusline --host claude" % expected_bin
+
+            # 1. Default sync writes expanded absolute launcher path (never ~)
+            res = sync_targets(host="all", repos=[tmp], env=env)
+            self.assertTrue(res["ok"])
+            with open(cset, encoding="utf-8") as fh:
+                cdoc = json.load(fh)
+            self.assertEqual(cdoc["statusLine"]["command"], expected_cmd)
+            self.assertNotIn("~/", cdoc["statusLine"]["command"])
+            with open(aset, encoding="utf-8") as fh:
+                adoc = json.load(fh)
+            sess_cmd = adoc["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            self.assertEqual(sess_cmd, "%s hook --host auggie SessionStart" % expected_bin)
+            self.assertNotIn("~/", sess_cmd)
+
+            # 2. Pre-rename legacy suite statuslines auto-upgrade instead of preserved_custom
+            legacy_cmds = (
+                "~/.local/bin/agentik-harness statusline --host claude",
+                "/opt/bin/" + "claude-" + "session statusline",
+                "/opt/bin/" + "claude-" + "code-session statusline",
+                "python3 -m claude_session.statusline",
+                "bash ${CLAUDE_PLUGIN_ROOT}/hooks/band-statusline.sh",
+                "/usr/local/bin/custom-statusline",
+                "bash ${CLAUDE_PLUGIN_ROOT}/run.sh",
+            )
+            for lcmd in legacy_cmds:
+                with open(cset, "w", encoding="utf-8") as fh:
+                    json.dump({"statusLine": {"type": "command", "command": lcmd}}, fh)
+                r_up = sync_targets(host="claude", repos=[tmp], env=env)
+                self.assertEqual(r_up["actions"][0]["status"], "wrote", msg=lcmd)
+                with open(cset, encoding="utf-8") as fh:
+                    self.assertEqual(json.load(fh)["statusLine"]["command"], expected_cmd)
+
+            # 3. Truly custom statusLine is preserved unless sync --force is given
+            with open(cset, "w", encoding="utf-8") as fh:
+                json.dump({"statusLine": {"type": "command", "command": "/opt/other/mybar"}}, fh)
+            r_pres = sync_targets(host="claude", repos=[tmp], env=env)
+            self.assertEqual(r_pres["actions"][0]["status"], "preserved_custom")
+
+            out_f, err_f = io.StringIO(), io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc_f = harness_main(
+                    ["sync", "--host", "claude", "--force", "--json", tmp],
+                    out=out_f,
+                    err=err_f,
+                    env=env,
+                )
+            self.assertEqual(rc_f, 0, err_f.getvalue())
+            fdoc = json.loads(out_f.getvalue())
+            self.assertEqual(fdoc["actions"][0]["status"], "wrote")
+            with open(cset, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["statusLine"]["command"], expected_cmd)
+
+    def test_auggie_key_scrubbing_user_tier_and_bundle_endpoint_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = _clean_env(tmp)
+            # 1. _key_shape scrubs /, \, @, and >64 char keys
+            long_k = "k" * 70
+            email_k = "alice" + "@" + "example.invalid"
+            shape = _key_shape({
+                "/opt/work/project-alpha": {"lastRun": 1},
+                "C:\\win\\project-beta": "ok",
+                email_k: {"role": "owner"},
+                long_k: 42,
+                "normalKey": True,
+            })
+            self.assertIn("<path>", shape)
+            self.assertIn("<redacted_key>", shape)
+            self.assertEqual(shape["normalKey"], "bool")
+            dumped_shape = json.dumps(shape)
+            for leaked in ("/opt/work/project-alpha", "project-beta", email_k, long_k):
+                self.assertNotIn(leaked, dumped_shape)
+
+            # 2. legacy-session-import.json workspace path keys never appear in probe_attempts
+            aug_home = os.path.join(tmp, ".augment")
+            os.makedirs(aug_home, exist_ok=True)
+            with open(os.path.join(aug_home, "legacy-session-import.json"), "w", encoding="utf-8") as fh:
+                json.dump({"/opt/secret/workspace/repo": {"imported": True}}, fh)
+            with open(os.path.join(aug_home, "session.json"), "w", encoding="utf-8") as fh:
+                json.dump({"tenantURL": "https://t1.api.augmentcode.invalid", "accessToken": "tok_test_123"}, fh)
+
+            # 3. Fake Node package with symlinked auggie_bin + 2-level .js/.mjs/.cjs files
+            pkg_root = os.path.join(tmp, "node_modules", "@augmentcode", "auggie")
+            dist_chunks = os.path.join(pkg_root, "dist", "chunks")
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(dist_chunks, exist_ok=True)
+            os.makedirs(bin_dir, exist_ok=True)
+            with open(os.path.join(pkg_root, "package.json"), "w", encoding="utf-8") as fh:
+                json.dump({"name": "@augmentcode/auggie", "version": "0.0.1"}, fh)
+            entry_js = os.path.join(pkg_root, "augment.mjs")
+            with open(entry_js, "w", encoding="utf-8") as fh:
+                fh.write('#!/usr/bin/env node\nconst p = "/get-models"; const q = "/billing/credits";\n')
+            os.chmod(entry_js, 0o755)
+            with open(os.path.join(dist_chunks, "usage.cjs"), "w", encoding="utf-8") as fh:
+                fh.write('const e1 = "/usage/summary"; const e2 = "get-element"; const e3 = "credit-balance";\n')
+            # Level 3 file should not be walked (beyond 2 levels under pkg_root)
+            deep_dir = os.path.join(dist_chunks, "too", "deep")
+            os.makedirs(deep_dir, exist_ok=True)
+            with open(os.path.join(deep_dir, "ignored.js"), "w", encoding="utf-8") as fh:
+                fh.write('const deepEp = "/billing/too-deep";\n')
+
+            auggie_link = os.path.join(bin_dir, "auggie")
+            os.symlink(entry_js, auggie_link)
+
+            discovered = _discover_auggie_bundle_endpoints(auggie_link)
+            self.assertEqual(discovered, ["billing/credits", "credit-balance", "usage/summary"])
+            self.assertNotIn("get-models", discovered)
+            self.assertNotIn("get-element", discovered)
+            self.assertNotIn("billing/too-deep", discovered)
+
+            # 4. Probing: get-models returns user_tier; POST billing/credits gets 405 -> GET 200 JSON
+            class FakeHTTPResp:
+                def __init__(self, status, body_dict):
+                    self.status = status
+                    self._raw = json.dumps(body_dict).encode("utf-8")
+
+                def read(self, _n=-1):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            seen_calls = []
+
+            def fake_urlopen(req, timeout=0):
+                seen_calls.append((req.full_url, req.get_method(), timeout))
+                if req.full_url.endswith("/get-models"):
+                    return FakeHTTPResp(200, {"models": [], "user_tier": "pro_tier@ignored!"})
+                if req.full_url.endswith("/billing/credits"):
+                    if req.get_method() == "POST":
+                        return FakeHTTPResp(405, {"error": "method not allowed"})
+                    return FakeHTTPResp(200, {"credits_used": 250, "credits_limit": 1000})
+                return FakeHTTPResp(404, {})
+
+            env_probe = dict(env, AGENTIK_AUGGIE_BIN=auggie_link, AUGMENT_HOME=aug_home)
+            with mock.patch("agentik_harness.band._probe_auggie_cli", return_value=(None, None, [])), \
+                    mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen):
+                res = read_auggie_usage(refresh=True, env=env_probe, now=1796533900.0)
+
+            self.assertTrue(res["parsed"])
+            self.assertEqual(res["source"], "live")
+            self.assertEqual(res["used_ratio"], 0.25)
+            # '@' in user_tier is rejected by sanitizer; test valid tier below too
+            self.assertIsNone(res["user_tier"])
+
+            cmds = {a["cmd"]: a for a in res["probe_attempts"]}
+            self.assertIn("bundle:endpoints", cmds)
+            self.assertEqual(
+                cmds["bundle:endpoints"]["key_shape"]["endpoints"],
+                ["billing/credits", "credit-balance", "usage/summary"],
+            )
+            self.assertIn("https:POST /billing/credits", cmds)
+            self.assertIn("https:GET /billing/credits", cmds)
+            self.assertTrue(cmds["https:GET /billing/credits"]["parsed"])
+            self.assertNotIn("/opt/secret/workspace/repo", json.dumps(res))
+            self.assertIn("<path>", json.dumps(cmds["local:legacy-session-import.json"]["key_shape"]))
+            self.assertTrue(any(
+                u.endswith("/billing/credits") and m == "GET" and t == 2.5
+                for u, m, t in seen_calls
+            ))
+
+            # 5. Valid user_tier from POST /get-models is sanitized to <=24 [A-Za-z0-9_-] chars
+            def fake_urlopen_tier(req, timeout=0):
+                if req.full_url.endswith("/get-models"):
+                    return FakeHTTPResp(200, {"user_tier": "enterprise-plus-2026-tier-extra-long"})
+                return FakeHTTPResp(404, {})
+
+            with mock.patch("agentik_harness.band._probe_auggie_cli", return_value=(None, None, [])), \
+                    mock.patch("agentik_harness.band.urllib.request.urlopen", side_effect=fake_urlopen_tier):
+                res_tier = read_auggie_usage(refresh=True, env=env_probe, now=1796533950.0)
+            self.assertEqual(res_tier["user_tier"], "enterprise-plus-2026-tie")
+            self.assertEqual(len(res_tier["user_tier"]), 24)
+            gm_att = [a for a in res_tier["probe_attempts"] if a["cmd"] == "https:POST /get-models"][0]
+            self.assertEqual(gm_att["user_tier"], "enterprise-plus-2026-tie")
+            self.assertEqual(gm_att["key_shape"]["user_tier"], "str")
 
 
 if __name__ == "__main__":

@@ -364,8 +364,8 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `hint.setup.blocked.old`: Python `{version}` is older than `{floor}`. Set AGENTIK_PYTHON to a newer one.
 - `setup.path.why`: The line below mends this terminal; the line marked add mends each new one.
 - `hint.setup.path`: next: `{command}`
-- `hint.setup.rest`: next: claude
-- `hint.setup.done`: next: claude
+- `hint.setup.rest`: next: agentik harness session
+- `hint.setup.done`: next: agentik harness session
 - `hint.setup.page`: `{names}` installs its own command: its page has the line
 - `setup.ask`: Run these `{count}` commands now? y for yes, n or Enter for no.
 - `setup.ask.one`: Run this `{count}` command now? y for yes, n or Enter for no.
@@ -1076,3 +1076,14 @@ The picker's fixed words (row sc12-picker); a refusal's `!` is the writer's mark
 - `status.agy.none`: none metered
 - `status.agy.head`: `{n}` metered, `{live}` live agy processes
 - `status.agy.head.one`: 1 metered, `{live}` live agy processes
+
+## Workflow guidance
+
+- `workflow.head`: Next commands:
+- `workflow.session.label`: Start an interactive project session:
+- `workflow.session.cmd`:     agentik harness session
+- `workflow.session.claude`:     agentik harness session --host claude --profile orchestrator-opus --park
+- `workflow.exec.label`: Run one non-interactive task:
+- `workflow.exec.cmd`:     agentik harness exec --host claude --model opus -- "<prompt>"
+- `workflow.observer.label`: Open the live multi-project session and quota monitor:
+- `workflow.observer.cmd`:     agentik observer watch

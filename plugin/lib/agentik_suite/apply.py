@@ -875,6 +875,21 @@ def _failure(command, result):
     return ("err.setup.step" if result["last"] else "err.setup.step.silent"), values
 
 
+def workflow_guidance(t):
+    """Print copy-safe post-install / post-upgrade workflow commands."""
+    if t.quiet:
+        return
+    t.blank()
+    t.line("workflow.head", style="name")
+    t.line("workflow.session.label", style="hint")
+    t.line("workflow.session.cmd")
+    t.line("workflow.session.claude")
+    t.line("workflow.exec.label", style="hint")
+    t.line("workflow.exec.cmd")
+    t.line("workflow.observer.label", style="hint")
+    t.line("workflow.observer.cmd")
+
+
 def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
     t = cmd.t
     failure = failure and (tuple(failure) + (1, "step_failed"))[:4]  # (id, values, exit, JSON code)
@@ -946,7 +961,8 @@ def report(cmd, names, steps, ran, wrote, failure, journal, home, seconds=0):
         return code
     if page_close(steps):  # fh13 R7: a note, since its line is no command
         _note(t, *page_close(steps)[:1], **page_close(steps)[1])
-    t.hint("hint.setup.done")  # next: claude (row sc8 R3; D23-1)
+    workflow_guidance(t)
+    t.hint("hint.setup.done")  # next: agentik harness session
     return code
 
 

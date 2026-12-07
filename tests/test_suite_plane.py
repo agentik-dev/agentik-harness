@@ -526,6 +526,36 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
             self.assertEqual(rc_c, 0, "%s: %s %s" % (args, out_c, err_c))
             self.assertTrue(json.loads(out_c)["ok"])
 
+    def test_setup_update_and_doctor_emit_copy_safe_workflow_guidance(self):
+        self.make_stub("agy")
+        self.make_stub(
+            "ps",
+            "#!/bin/sh\necho \"1 /sbin/launchd\"\n"
+            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n",
+        )
+        rc_s, out_s, err_s = self.run_exec(SETUP_SH, "--host", "agy", "--yes")
+        self.assertEqual(rc_s, 0, out_s + err_s)
+        for expected in (
+            "    agentik harness session",
+            "    agentik harness session --host claude --profile orchestrator-opus --park",
+            '    agentik harness exec --host claude --model opus -- "<prompt>"',
+            "    agentik observer watch",
+        ):
+            self.assertIn(expected, out_s)
+        self.assertIn("next: agentik harness session", err_s)
+
+        door = os.path.join(self.bindir, "agentik")
+        rc_d, out_d, err_d = self.run_exec(door, "doctor")
+        self.assertEqual(rc_d, 0, out_d + err_d)
+        self.assertIn("    agentik harness session --host claude --profile orchestrator-opus --park", out_d)
+        self.assertIn("    agentik observer watch", out_d)
+
+        rc_u, out_u, err_u = self.run_exec(door, "update", "--host", "agy", "--yes")
+        self.assertEqual(rc_u, 0, out_u + err_u)
+        self.assertIn("    agentik harness session", out_u)
+        self.assertIn('    agentik harness exec --host claude --model opus -- "<prompt>"', out_u)
+        self.assertIn("    agentik observer watch", out_u)
+
 
 if __name__ == "__main__":
     unittest.main()

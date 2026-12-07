@@ -193,4 +193,15 @@ def cmd_doctor(args, out, err):
         for c in doc["checks"]:
             tail = " (mend: %s)" % c["remedy"] if c.get("remedy") else ""
             out.write("%s %s: %s%s\n" % (c["status"], c["name"], c["detail"], tail))
+        if not doc["failed"]:
+            out.write(
+                "\nNext commands:\n"
+                "  Start an interactive project session:\n"
+                "    agentik harness session\n"
+                "    agentik harness session --host claude --profile orchestrator-opus --park\n"
+                "  Run one non-interactive task:\n"
+                '    agentik harness exec --host claude --model opus -- "<prompt>"\n'
+                "  Open the live multi-project session and quota monitor:\n"
+                "    agentik observer watch\n"
+            )
     return 2 if doc["failed"] else 0

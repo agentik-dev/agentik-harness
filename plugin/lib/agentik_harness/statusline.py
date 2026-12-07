@@ -50,6 +50,13 @@ CYAN = "\033[36m"
 
 _DATE_SUFFIX_RE = re.compile(r"-20\d{6}\Z")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_OBS_SESSIONS_RE = re.compile(r"(\d+)\s+sessions?\b")
+_OBS_STUCK_RE = re.compile(r"(\d+)\s+stuck\b")
+_OBS_LIMITED_RE = re.compile(r"(\d+)\s+limited\b")
+_OBS_WAITING_RE = re.compile(r"(\d+)\s+wait(?:s|ing)?\s+on\s+you\b")
+_OBS_HELPERS_RE = re.compile(r"(\d+)\s+wait(?:s|ing)?\s+on\s+(?:a\s+)?helpers?\b")
+_OBS_QUESTIONS_RE = re.compile(r"(\d+)\s+open\s+questions?\b")
+_OBS_FIRST_RE = re.compile(r"first:\s*([A-Za-z0-9_./-]+)")
 
 
 def _xdg_state_base(env=None):
@@ -354,8 +361,112 @@ def handover_segment(meter, env=None):
     return None, None
 
 
+def _is_ascii_terminal(env=None):
+    env = os.environ if env is None else env
+    if str(env.get("TERM") or "").strip().lower() == "dumb":
+        return True
+    lc_all = str(env.get("LC_ALL") or "").strip()
+    if lc_all in ("C", "POSIX"):
+        return True
+    lang = str(env.get("LANG") or "").strip()
+    return (not lc_all) and lang in ("C", "POSIX")
+
+
+def _int_count(val):
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _extract_observer_counts(doc, headline):
+    counts = doc.get("counts")
+    if isinstance(counts, dict):
+        return {
+            "sessions": _int_count(counts.get("sessions")),
+            "stuck": _int_count(counts.get("stuck")),
+            "limited": _int_count(counts.get("limited")),
+            "waiting": _int_count(counts.get("waiting")),
+            "helpers": _int_count(counts.get("helpers")),
+            "questions": _int_count(counts.get("questions")),
+            "first_repo": str(counts.get("first_repo") or "").strip(),
+        }
+    if not headline:
+        return None
+
+    def _rx_int(rx):
+        match = rx.search(headline)
+        return int(match.group(1)) if match else 0
+
+    m_first = _OBS_FIRST_RE.search(headline)
+    parsed = {
+        "sessions": _rx_int(_OBS_SESSIONS_RE),
+        "stuck": _rx_int(_OBS_STUCK_RE),
+        "limited": _rx_int(_OBS_LIMITED_RE),
+        "waiting": _rx_int(_OBS_WAITING_RE),
+        "helpers": _rx_int(_OBS_HELPERS_RE),
+        "questions": _rx_int(_OBS_QUESTIONS_RE),
+        "first_repo": m_first.group(1).strip() if m_first else "",
+    }
+    if not any(
+        parsed[k] for k in ("sessions", "stuck", "limited", "waiting", "helpers", "questions")
+    ) and not parsed["first_repo"]:
+        return None
+    return parsed
+
+
+def _truncate_words(text, limit=48, ellipsis="\u2026"):
+    if len(text) <= limit:
+        return text
+    cut = text[: max(1, limit - len(ellipsis))].rsplit(" ", 1)[0].rstrip(" ,;:")
+    if not cut:
+        cut = text[: max(1, limit - len(ellipsis))]
+    return cut + ellipsis
+
+
+def _format_observer_alert(parsed, headline, ascii_mode=False):
+    if parsed is not None:
+        tokens = []
+        if ascii_mode:
+            if parsed["sessions"] > 0:
+                tokens.append("%ds" % parsed["sessions"])
+            if parsed["stuck"] > 0:
+                tokens.append("x%d" % parsed["stuck"])
+            if parsed["limited"] > 0:
+                tokens.append("L%d" % parsed["limited"])
+            if parsed["waiting"] > 0:
+                tokens.append("!%d" % parsed["waiting"])
+            if parsed["helpers"] > 0 and parsed["stuck"] == 0 and parsed["waiting"] == 0:
+                tokens.append("~%d" % parsed["helpers"])
+            if parsed["questions"] > 0:
+                tokens.append("?%d" % parsed["questions"])
+            if parsed["first_repo"]:
+                tokens.append("-> %s" % parsed["first_repo"])
+        else:
+            if parsed["sessions"] > 0:
+                tokens.append("\u25c9%d" % parsed["sessions"])
+            if parsed["stuck"] > 0:
+                tokens.append("\u2717%d" % parsed["stuck"])
+            if parsed["limited"] > 0:
+                tokens.append("\u2298%d" % parsed["limited"])
+            if parsed["waiting"] > 0:
+                tokens.append("\u23f8%d" % parsed["waiting"])
+            if parsed["helpers"] > 0 and parsed["stuck"] == 0 and parsed["waiting"] == 0:
+                tokens.append("\u29d6%d" % parsed["helpers"])
+            if parsed["questions"] > 0:
+                tokens.append("\u2696%d" % parsed["questions"])
+            if parsed["first_repo"]:
+                tokens.append("\u2192 %s" % parsed["first_repo"])
+        if tokens:
+            return " ".join(tokens)
+    if not headline:
+        return None
+    return _truncate_words(headline, limit=48, ellipsis="..." if ascii_mode else "\u2026")
+
+
 def _observer_alert(env=None, now=None):
-    """Return a short inline alert string only when `headline.json` is fresh and `waits` is true."""
+    """Return a compact width-1 glyph alert string when `headline.json` is fresh and `waits` is true."""
+    env = os.environ if env is None else env
     base = _xdg_state_base(env)
     now = time.time() if now is None else float(now)
     hpath = os.path.join(base, "agentik-observer", "headline.json")
@@ -375,7 +486,8 @@ def _observer_alert(env=None, now=None):
         headline = str(doc.get("headline") or doc.get("line") or "").strip()
         if headline.startswith("Observer:"):
             headline = headline[len("Observer:"):].strip()
-        return headline[:48] if headline else None
+        parsed = _extract_observer_counts(doc, headline)
+        return _format_observer_alert(parsed, headline, ascii_mode=_is_ascii_terminal(env))
     except (OSError, ValueError):
         return None
 
@@ -890,12 +1002,24 @@ def render_statusline(payload, color=True, host="auto", env=None, now=None):
         hcol = CYAN if tone == "handed" else (RED if tone == "unspawned" else YELLOW)
         # Right after ctx so narrow terminals keep it when the model name drops.
         parts.insert(5, ("%s%s%s%s" % (BOLD, hcol, handover_txt, RESET)) if color else handover_txt)
+    ascii_mode = _is_ascii_terminal(env)
+    tight = 0 < width < 120
     if helpers_txt:
-        parts.append(helpers_txt)
+        if tight:
+            h_val = helpers_txt.split(" ", 1)[1] if " " in helpers_txt else helpers_txt
+            parts.append(("h%s" if ascii_mode else "\u29d6%s") % h_val)
+        else:
+            parts.append(helpers_txt)
     if open_g:
-        parts.append("gate %d open" % open_g)
+        if tight:
+            parts.append(("g%d" if ascii_mode else "\u2699%d") % open_g)
+        else:
+            parts.append("gate %d open" % open_g)
     if open_q:
-        parts.append("decisions %d open" % open_q)
+        if tight:
+            parts.append(("q%d" if ascii_mode else "\u2696%d") % open_q)
+        else:
+            parts.append("decisions %d open" % open_q)
     if obs_alert:
         parts.append(("%sobs %s%s" % (YELLOW, obs_alert, RESET)) if color else ("obs %s" % obs_alert))
 

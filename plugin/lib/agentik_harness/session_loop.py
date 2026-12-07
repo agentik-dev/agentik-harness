@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover - non-POSIX hosts
     termios = None
 
 __all__ = [
+    "CLAUDE_PARK_PROMPT",
     "SessionSupervisor",
     "bind_launch",
     "cmd_session",
@@ -62,6 +63,19 @@ HEADLESS_HOP_PROMPT = (
     "Report in three lines what you have done since the handover and what `Next act` is now; "
     "start no new work in this turn (the handover prompt already queued it)."
 )
+CLAUDE_PARK_PROMPT = (
+    "Run /session:status, summarize current branch and HANDOFF.md in 3 bullets, "
+    "and wait at the prompt."
+)
+_SESSION_RUN_BARE = frozenset({"-n", "--dry-run", "--rejoin"})
+_SESSION_RUN_VALUED = frozenset({"--chain", "--profile", "--cap", "--floor", "--settle"})
+_CLAUDE_VALUED_FLAGS = frozenset({
+    "-r", "--resume", "--model", "--effort", "--add-dir", "--permission-mode",
+    "--output-format", "--input-format", "--append-system-prompt", "--system-prompt",
+    "--allowedTools", "--disallowedTools", "--mcp-config", "--session-id",
+    "--settings", "--agents", "--fallback-model", "--max-turns", "--max-budget-usd",
+    "-p", "--print",
+})
 MIN_USER_TURNS = 3
 LAUNCH_KEEP_SECONDS = 7 * 86400
 _LAUNCH_RE = re.compile(r"\A[A-Za-z0-9-]{8,64}\Z")
@@ -559,6 +573,102 @@ class SessionSupervisor(object):
         return "cd %s && agy -r %s" % (shlex.quote(ws), succ)
 
 
+def _has_flag(args, name):
+    return any(a == name or a.startswith(name + "=") for a in args)
+
+
+def _extract_flag_value(args, name):
+    for i, arg in enumerate(args):
+        if arg == name and i + 1 < len(args):
+            return args[i + 1]
+        if arg.startswith(name + "="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _has_explicit_prompt(claude_args):
+    skip = False
+    for arg in claude_args:
+        if skip:
+            skip = False
+            continue
+        if arg in ("-p", "--print"):
+            return True
+        if arg in _CLAUDE_VALUED_FLAGS:
+            skip = True
+            continue
+        if arg.startswith("-") or any(arg.startswith(f + "=") for f in _CLAUDE_VALUED_FLAGS if f.startswith("--")):
+            continue
+        return True
+    return False
+
+
+def _split_session_run_args(host_args):
+    if "--" in host_args:
+        idx = host_args.index("--")
+        return list(host_args[:idx]), list(host_args[idx + 1:])
+    run_extra = []
+    i = 0
+    while i < len(host_args):
+        word = host_args[i]
+        if word in _SESSION_RUN_BARE:
+            run_extra.append(word)
+            i += 1
+        elif word in _SESSION_RUN_VALUED:
+            run_extra.append(word)
+            if i + 1 < len(host_args):
+                run_extra.append(host_args[i + 1])
+                i += 2
+            else:
+                i += 1
+        elif any(word.startswith(v + "=") for v in _SESSION_RUN_VALUED):
+            run_extra.append(word)
+            i += 1
+        else:
+            break
+    return run_extra, list(host_args[i:])
+
+
+def _build_claude_session_argv(sess_bin, claude_bin, host_args, profile=None, model=None,
+                               prompt=None, park=False):
+    if sess_bin:
+        if profile is None and model is None and prompt is None and not park and "--" not in host_args:
+            return [sess_bin, "run"] + list(host_args)
+        run_extra, claude_extra = _split_session_run_args(host_args)
+        run_flags = []
+        if profile and not _has_flag(run_extra, "--profile"):
+            run_flags.extend(["--profile", profile])
+        run_flags.extend(run_extra)
+        eff_profile = profile or _extract_flag_value(run_extra, "--profile")
+        claude_flags = []
+        if model and not _has_flag(claude_extra, "--model"):
+            claude_flags.extend(["--model", model])
+        claude_flags.extend(claude_extra)
+        eff_prompt = prompt
+        if eff_prompt is None and park and not _has_explicit_prompt(claude_extra):
+            if eff_profile is None or eff_profile in ("orchestrator-opus", "orchestrator"):
+                eff_prompt = CLAUDE_PARK_PROMPT
+        if eff_prompt:
+            claude_flags.append(eff_prompt)
+        cmd_argv = [sess_bin, "run"] + run_flags
+        if claude_flags:
+            cmd_argv.append("--")
+            cmd_argv.extend(claude_flags)
+        return cmd_argv
+
+    claude_flags = []
+    if model and not _has_flag(host_args, "--model"):
+        claude_flags.extend(["--model", model])
+    claude_flags.extend(host_args)
+    eff_prompt = prompt
+    if eff_prompt is None and park and not _has_explicit_prompt(host_args):
+        if profile is None or profile in ("orchestrator-opus", "orchestrator"):
+            eff_prompt = CLAUDE_PARK_PROMPT
+    if eff_prompt:
+        claude_flags.append(eff_prompt)
+    return [claude_bin] + claude_flags
+
+
 def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None):
     err = err or sys.stderr
     if exec_reattach:
@@ -583,6 +693,13 @@ def cmd_session(args, out, err):
     host_args = list(args.agy_args or [])
     if host_args and host_args[0] == "--":
         host_args = host_args[1:]
+    profile = str(getattr(args, "profile", None) or "").strip() or None
+    model = str(getattr(args, "model", None) or "").strip() or None
+    prompt = getattr(args, "prompt", None)
+    if prompt is not None and not str(prompt):
+        prompt = None
+    park = bool(getattr(args, "park", False))
+
     try:
         cwd = os.getcwd()
     except OSError:
@@ -604,18 +721,35 @@ def cmd_session(args, out, err):
 
     if resolved_host == "claude":
         sess_bin = env.get("AGENTIK_SESSION_BIN") or shutil.which("agentik-session", path=spath)
-        if sess_bin:
-            cmd_argv = [sess_bin, "run"] + host_args
-        else:
-            claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
-            cmd_argv = [claude_bin] + host_args
+        claude_bin = env.get("CLAUDE_BIN") or shutil.which("claude", path=spath) or "claude"
+        cmd_argv = _build_claude_session_argv(
+            sess_bin,
+            claude_bin,
+            host_args,
+            profile=profile,
+            model=model,
+            prompt=prompt,
+            park=park,
+        )
         return _run_host_passthrough(cmd_argv, env=env, exec_reattach=exec_mode, err=err)
 
     if resolved_host == "auggie":
         auggie_bin = env.get("AUGGIE_BIN") or shutil.which("auggie", path=spath) or "auggie"
-        return _run_host_passthrough([auggie_bin] + host_args, env=env, exec_reattach=exec_mode, err=err)
+        auggie_args = []
+        if model and not _has_flag(host_args, "--model"):
+            auggie_args.extend(["--model", model])
+        auggie_args.extend(host_args)
+        if prompt:
+            auggie_args.append(prompt)
+        return _run_host_passthrough([auggie_bin] + auggie_args, env=env, exec_reattach=exec_mode, err=err)
 
     agy_bin = getattr(args, "agy", None) or env.get("AGY_BIN") or shutil.which("agy", path=spath) or "agy"
+    agy_host_args = []
+    if model and not _has_flag(host_args, "--model"):
+        agy_host_args.extend(["--model", model])
+    agy_host_args.extend(host_args)
+    if prompt:
+        agy_host_args.extend(["-i", prompt])
     ctx = prefs.get("context") or {}
     auto = bool(args.auto_rotate or ctx.get("auto_rotate_tui", False))
     tty_fd = sys.stdin.fileno() if hasattr(sys.stdin, "fileno") else None
@@ -624,12 +758,12 @@ def cmd_session(args, out, err):
             tty_fd = None
     except (OSError, ValueError):
         tty_fd = None
-    if args.headless and tty_fd is not None and not host_args:
+    if args.headless and tty_fd is not None and not agy_host_args:
         err.write("agentik session: --headless needs host print-mode flags, for example:\n")
         err.write("    agentik harness session --headless -- -p 'Run Next act'\n")
         return 2
     sup = SessionSupervisor(
-        host_args,
+        agy_host_args,
         agy_bin=agy_bin,
         env=env,
         auto_rotate=auto,

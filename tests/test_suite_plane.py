@@ -790,7 +790,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         with open(os.path.join(h_local, "plugin", ".claude-plugin", "plugin.json"), encoding="utf-8") as pf:
             self.assertEqual(json.load(pf)["version"], "0.2.9")
         with open(os.path.join(self.home, "uv_calls.log"), encoding="utf-8") as uvf:
-            self.assertIn("tool install " + os.path.realpath(o_local), uvf.read())
+            self.assertIn("tool install --force " + os.path.realpath(o_local), uvf.read())
         with open(os.path.join(self.home, "harness_install.log"), encoding="utf-8") as hlf:
             self.assertIn("install-cli", hlf.read())
 
@@ -814,7 +814,8 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
             LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_dirty, 0, err_dirty)
-        self.assertFalse(any(s["id"] == "source" for s in json.loads(out_dirty)["steps"]))
+        self.assertFalse(any(s["id"] == "source" and "pull --ff-only" in (s["command"] or "")
+                             for s in json.loads(out_dirty)["steps"]))
         os.unlink(os.path.join(h_local, "DIRTY.txt"))
 
         shutil.rmtree(h_remote)
@@ -823,6 +824,74 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         )
         self.assertEqual(rc_off, 0, out_off + err_off)
         self.assertTrue(json.loads(out_off)["ok"])
+
+    def test_public_observer_registration_and_workbox_https_uv_update(self):
+        from agentik_suite import plan, tools
+
+        lib_dir = str(REPO_ROOT / "plugin" / "lib")
+        pub = tools.public(lib_dir)
+        self.assertEqual(pub["tools"]["observer"], "agentik-dev/agentik-observer")
+        self.assertEqual(pub["needs"]["observer"], ["uv"])
+        self.assertIn("observer", pub["own_command"])
+        self.assertEqual(plan.NEEDS["uv"], ("uv", None))
+        self.assertEqual(
+            tools.page(lib_dir, "observer"),
+            "https://github.com/agentik-dev/agentik-observer#install",
+        )
+
+        self.make_stub("claude", CLAUDE_STUB)
+        self.make_stub("agy")
+        self.make_stub(
+            "ps",
+            "#!/bin/sh\necho \"1 /sbin/launchd\"\n"
+            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n",
+        )
+
+        # 1. With uv present and observer not installed, zero-noun update does not install observer
+        self.make_stub("uv", "#!/bin/sh\necho \"$*\" >> \"$HOME/uv_calls.log\"\nexit 0\n")
+        rc_0, out_0, err_0 = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_0, 0, err_0)
+        https_cmd = "uv tool install --force git+https://github.com/agentik-dev/agentik-observer.git"
+        self.assertFalse(any(s.get("command") == https_cmd for s in json.loads(out_0)["steps"]))
+
+        # 2. Explicit noun `update observer` and `update agentik-observer` work even before observer is installed
+        for noun in ("observer", "agentik-observer"):
+            rc_n, out_n, err_n = self.run_exec(
+                LAUNCHER_SH, "update", noun, "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            )
+            self.assertEqual(rc_n, 0, err_n)
+            steps_n = json.loads(out_n)["steps"]
+            self.assertTrue(any(s["id"] == "source" and s.get("command") == https_cmd for s in steps_n),
+                            "%s missing HTTPS uv step: %s" % (noun, steps_n))
+
+        # 3. Real `update observer --host agy --yes --json` executes anonymous HTTPS uv install
+        rc_agy, out_agy, err_agy = self.run_exec(
+            LAUNCHER_SH, "update", "observer", "--host", "agy", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_agy, 0, out_agy + err_agy)
+        upd_agy = json.loads(out_agy)
+        self.assertTrue(upd_agy["ok"])
+        self.assertIn(https_cmd, upd_agy["ran"])
+
+        # 4. When agentik-observer is already installed on PATH with no local checkout, zero-noun update refreshes it
+        self.make_stub("agentik-observer")
+        uv_log = os.path.join(self.home, "uv_calls.log")
+        if os.path.exists(uv_log):
+            os.unlink(uv_log)
+        rc_all, out_all, err_all = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_all, 0, out_all + err_all)
+        upd_all = json.loads(out_all)
+        self.assertTrue(upd_all["ok"])
+        self.assertIn(https_cmd, upd_all["ran"])
+        with open(uv_log, encoding="utf-8") as uvf:
+            self.assertIn(
+                "tool install --force git+https://github.com/agentik-dev/agentik-observer.git",
+                uvf.read(),
+            )
 
 
 if __name__ == "__main__":

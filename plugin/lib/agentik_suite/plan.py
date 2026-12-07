@@ -43,7 +43,7 @@ PROFILE_LINE = 'export PATH="$HOME/.local/bin:$PATH"'
 # is one (row ic2-needs R1). A word with no reading makes no row. The word comes from a `needs` row
 # of the tool's describe in the cache, whose `name` is the word in any case and whose `optional` is
 # not true, else from public.json's `needs` (row ak10c5-table-gone R4); setup starts no describe.
-NEEDS = {"Go": ("go", None), "PyYAML": ("python3", "import yaml")}
+NEEDS = {"Go": ("go", None), "PyYAML": ("python3", "import yaml"), "uv": ("uv", None)}
 NEED_WALL = 2.0
 # The interpreters a module need is asked of, in order (row sn1-need-notread R1): the python3 first
 # on PATH, then those the needing tool's own launcher tries after it, in its order, so the plan finds

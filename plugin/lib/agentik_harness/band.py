@@ -21,6 +21,7 @@ __all__ = [
     "COMPACTION_DROP_CEILING",
     "COMPACTION_PREV_FLOOR",
     "bucket_for_model",
+    "classify_auggie_band",
     "classify_band",
     "cmd_band",
     "collect_band_snapshot",
@@ -30,9 +31,11 @@ __all__ = [
     "format_band_markdown",
     "is_interactive_wrapper",
     "modify_meter",
+    "normalize_auggie_usage",
     "parse_iso_epoch",
     "patch_meter",
     "read_agy_usage",
+    "read_auggie_usage",
     "read_meter",
     "session_dir",
     "state_dir",
@@ -359,6 +362,455 @@ def read_agy_usage(refresh=False, ttl_seconds=180, env=None, now=None):
         except (OSError, ValueError):
             pass
     return None, "unavailable"
+
+
+_AUGGIE_CONTAINERS = (
+    "usage", "credits", "quota", "billing", "allowance", "balance", "subscription",
+    "data", "account", "plan",
+)
+_AUGGIE_USED_KEYS = ("credits_used", "creditsUsed", "usedCredits", "consumed", "used")
+_AUGGIE_CEILING_KEYS = (
+    "credits_limit", "creditsLimit", "totalCredits", "includedCredits",
+    "allowance", "limit", "ceiling", "quota",
+)
+_AUGGIE_REMAINING_KEYS = (
+    "credits_remaining", "creditsRemaining", "remainingCredits", "remaining", "balance",
+)
+_AUGGIE_RATIO_KEYS = (
+    "used_ratio", "usedRatio", "used_percent", "usedPercent",
+    "used_percentage", "usedPercentage", "percentUsed", "percentage", "percent",
+)
+_AUGGIE_RESET_KEYS = ("reset_at", "resetAt", "renewsAt", "periodEnd", "billingCycleEnd")
+_AUGGIE_SLASH_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*/\s*(\d[\d,]*(?:\.\d+)?)\s*credits?\b", re.I
+)
+_AUGGIE_CREDITS_SLASH_RE = re.compile(
+    r"\bcredits?\b[^\n]*?(\d[\d,]*(?:\.\d+)?)\s*/\s*(\d[\d,]*(?:\.\d+)?)", re.I
+)
+_AUGGIE_USED_RE = re.compile(r"\b(?:credits?\s+)?used\s*[:=]\s*(\d[\d,]*(?:\.\d+)?)", re.I)
+_AUGGIE_REM_RE = re.compile(
+    r"\b(?:credits?\s+)?(?:remaining|balance)\s*[:=]\s*(\d[\d,]*(?:\.\d+)?)", re.I
+)
+_AUGGIE_LIMIT_RE = re.compile(
+    r"\b(?:credits?\s+)?(?:limit|ceiling|quota|allowance|total)\s*[:=]\s*(\d[\d,]*(?:\.\d+)?)", re.I
+)
+_AUGGIE_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%(\s*(?:remaining|left))?", re.I)
+
+
+def _as_num(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip().replace(",", "")
+        if s.endswith("%"):
+            s = s[:-1].strip()
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def _safe_reset_at(val):
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s.isdigit():
+            return int(s)
+        if parse_iso_epoch(s) is not None:
+            return s
+    return None
+
+
+def _key_shape(obj, depth=0):
+    """Map dict keys strictly to value type names up to depth 3; never keep raw strings."""
+    if isinstance(obj, bool):
+        return "bool"
+    if isinstance(obj, int):
+        return "int"
+    if isinstance(obj, float):
+        return "float"
+    if isinstance(obj, str):
+        return "str"
+    if obj is None:
+        return "none"
+    if isinstance(obj, list):
+        return "list"
+    if isinstance(obj, dict):
+        if depth >= 3:
+            return "dict"
+        return {str(k): _key_shape(v, depth + 1) for k, v in list(obj.items())[:40]}
+    return type(obj).__name__
+
+
+def _walk_auggie_dicts(root):
+    """Yield candidate dicts breadth-first, prioritizing named quota/usage containers."""
+    queue = [(root, 0)]
+    seen = set()
+    while queue:
+        node, depth = queue.pop(0)
+        if not isinstance(node, dict) or id(node) in seen:
+            continue
+        seen.add(id(node))
+        yield node
+        if depth >= 5:
+            continue
+        priority = []
+        rest = []
+        for k, v in node.items():
+            if isinstance(v, dict):
+                if str(k) in _AUGGIE_CONTAINERS or str(k).lower() in _AUGGIE_CONTAINERS:
+                    priority.append((v, depth + 1))
+                else:
+                    rest.append((v, depth + 1))
+        queue.extend(priority + rest)
+
+
+def normalize_auggie_usage(raw):
+    """Normalize Auggie JSON dict or plain-text status into `{credits_used, credits_ceiling,
+    credits_remaining, used_ratio, reset_at}`, or `None` when nothing matches.
+    """
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        if stripped.startswith("{"):
+            try:
+                loaded = json.loads(stripped)
+                if isinstance(loaded, dict):
+                    raw = loaded
+            except ValueError:
+                pass
+    if isinstance(raw, str):
+        used = None
+        ceiling = None
+        remaining = None
+        ratio = None
+        m = _AUGGIE_SLASH_RE.search(raw) or _AUGGIE_CREDITS_SLASH_RE.search(raw)
+        if m:
+            used = _as_num(m.group(1))
+            ceiling = _as_num(m.group(2))
+        if used is None:
+            mu = _AUGGIE_USED_RE.search(raw)
+            if mu:
+                used = _as_num(mu.group(1))
+        mr = _AUGGIE_REM_RE.search(raw)
+        if mr:
+            remaining = _as_num(mr.group(1))
+        if ceiling is None:
+            ml = _AUGGIE_LIMIT_RE.search(raw)
+            if ml:
+                ceiling = _as_num(ml.group(1))
+        mp = _AUGGIE_PCT_RE.search(raw)
+        if mp:
+            pct = _as_num(mp.group(1))
+            if pct is not None:
+                frac = pct / 100.0
+                ratio = (1.0 - frac) if mp.group(2) else frac
+        if ratio is None and used is not None and ceiling is not None and ceiling > 0:
+            ratio = used / ceiling
+        elif ratio is None and ceiling is not None and ceiling > 0 and remaining is not None:
+            ratio = (ceiling - remaining) / ceiling
+        if ratio is not None:
+            ratio = round(max(0.0, min(1.0, ratio)), 4)
+        if used is None and ceiling is None and remaining is None and ratio is None:
+            return None
+        return {
+            "credits_used": used,
+            "credits_ceiling": ceiling,
+            "credits_remaining": remaining,
+            "used_ratio": ratio,
+            "reset_at": None,
+        }
+
+    if not isinstance(raw, dict):
+        return None
+
+    used = None
+    ceiling = None
+    remaining = None
+    ratio = None
+    reset_at = None
+    for node in _walk_auggie_dicts(raw):
+        if used is None:
+            for k in _AUGGIE_USED_KEYS:
+                if k in node:
+                    used = _as_num(node[k])
+                    if used is not None:
+                        break
+        if ceiling is None:
+            for k in _AUGGIE_CEILING_KEYS:
+                if k in node:
+                    ceiling = _as_num(node[k])
+                    if ceiling is not None:
+                        break
+        if remaining is None:
+            for k in _AUGGIE_REMAINING_KEYS:
+                if k in node:
+                    remaining = _as_num(node[k])
+                    if remaining is not None:
+                        break
+        if ratio is None:
+            for k in _AUGGIE_RATIO_KEYS:
+                if k in node:
+                    val = _as_num(node[k])
+                    if val is not None:
+                        is_pct = ("percent" in k.lower()) or val > 1.0
+                        ratio = (val / 100.0) if is_pct else val
+                        break
+        if reset_at is None:
+            for k in _AUGGIE_RESET_KEYS:
+                if k in node:
+                    reset_at = _safe_reset_at(node[k])
+                    if reset_at is not None:
+                        break
+
+    if ratio is None and used is not None and ceiling is not None and ceiling > 0:
+        ratio = used / ceiling
+    elif ratio is None and ceiling is not None and ceiling > 0 and remaining is not None:
+        ratio = (ceiling - remaining) / ceiling
+    if ratio is not None:
+        ratio = round(max(0.0, min(1.0, ratio)), 4)
+    if used is None and ceiling is None and remaining is None and ratio is None:
+        return None
+    return {
+        "credits_used": used,
+        "credits_ceiling": ceiling,
+        "credits_remaining": remaining,
+        "used_ratio": ratio,
+        "reset_at": reset_at,
+    }
+
+
+def _probe_auggie_cli(auggie_bin, env):
+    """Run ordered CLI probes with 4s timeout; return `(norm, source, attempts)`."""
+    probes = (
+        ("auggie account status --json", [auggie_bin, "account", "status", "--json"], "json"),
+        ("auggie usage --json", [auggie_bin, "usage", "--json"], "json"),
+        ("auggie account status", [auggie_bin, "account", "status"], "text"),
+    )
+    attempts = []
+    for label, argv, fmt in probes:
+        exit_code = None
+        key_shape = None
+        parsed = False
+        error_kind = None
+        norm = None
+        try:
+            proc = subprocess.run(
+                argv,
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=4,
+            )
+            exit_code = proc.returncode
+            out = (proc.stdout or "").strip()
+            if fmt == "json":
+                doc = None
+                if out:
+                    try:
+                        loaded = json.loads(out)
+                        if isinstance(loaded, dict):
+                            doc = loaded
+                            key_shape = _key_shape(doc)
+                    except ValueError:
+                        doc = None
+                if exit_code != 0:
+                    error_kind = "nonzero_exit"
+                elif doc is not None:
+                    norm = normalize_auggie_usage(doc)
+                    if norm and norm.get("used_ratio") is not None:
+                        parsed = True
+                    else:
+                        norm = None
+                        error_kind = "unrecognized_schema"
+                else:
+                    error_kind = "empty_output" if not out else "invalid_json"
+            else:
+                if exit_code != 0:
+                    error_kind = "nonzero_exit"
+                elif out:
+                    norm = normalize_auggie_usage(out)
+                    if norm and norm.get("used_ratio") is not None:
+                        parsed = True
+                    else:
+                        norm = None
+                        error_kind = "unrecognized_text"
+                else:
+                    error_kind = "empty_output"
+        except subprocess.TimeoutExpired:
+            error_kind = "timeout"
+        except OSError:
+            error_kind = "not_executable"
+
+        attempts.append({
+            "cmd": label,
+            "exit_code": exit_code,
+            "format": fmt,
+            "parsed": parsed,
+            "key_shape": key_shape,
+            "error_kind": error_kind,
+        })
+        if parsed and norm is not None:
+            return norm, "live", attempts
+    return None, None, attempts
+
+
+def _probe_auggie_local_files(env):
+    """Read only numeric credit/quota keys from `$AUGMENT_HOME` or `~/.augment` JSON files."""
+    home = env.get("HOME") or os.path.expanduser("~")
+    aug_home = env.get("AUGMENT_HOME") or os.path.join(os.path.abspath(home), ".augment")
+    attempts = []
+    for fname in ("usage.json", "account.json"):
+        fpath = os.path.join(aug_home, fname)
+        if not os.path.isfile(fpath):
+            continue
+        key_shape = None
+        parsed = False
+        error_kind = None
+        norm = None
+        try:
+            with open(fpath, encoding="utf-8") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                key_shape = _key_shape(loaded)
+                norm = normalize_auggie_usage(loaded)
+                if norm and norm.get("used_ratio") is not None:
+                    parsed = True
+                else:
+                    norm = None
+                    error_kind = "unrecognized_schema"
+            else:
+                error_kind = "invalid_json"
+        except ValueError:
+            error_kind = "invalid_json"
+        except OSError:
+            error_kind = "read_error"
+        attempts.append({
+            "cmd": "local:" + fname,
+            "exit_code": None,
+            "format": "json",
+            "parsed": parsed,
+            "key_shape": key_shape,
+            "error_kind": error_kind,
+        })
+        if parsed and norm is not None:
+            return norm, "local", attempts
+    return None, None, attempts
+
+
+def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
+    """Probe Auggie credit usage best-effort and cache scrubbed results in `auggie-usage.json`."""
+    env = os.environ if env is None else env
+    now = time.time() if now is None else float(now)
+
+    sdir = state_dir(env)
+    cache_path = os.path.join(sdir, "auggie-usage.json")
+    if not refresh and os.path.isfile(cache_path):
+        try:
+            age = now - os.path.getmtime(cache_path)
+            if age <= ttl_seconds:
+                with open(cache_path, encoding="utf-8") as fh:
+                    cached = json.load(fh)
+                if isinstance(cached, dict):
+                    res = dict(cached)
+                    res["source"] = "cache"
+                    return res
+        except (OSError, ValueError):
+            pass
+
+    if "AGENTIK_AUGGIE_BIN" in env:
+        auggie_bin = env.get("AGENTIK_AUGGIE_BIN") or None
+    else:
+        search_path = env.get("PATH", "")
+        home_bin = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "bin")
+        full_path = "%s:%s" % (search_path, home_bin) if search_path else home_bin
+        auggie_bin = shutil.which("auggie", path=full_path)
+
+    norm, source, attempts = (None, None, [])
+    if auggie_bin:
+        norm, source, attempts = _probe_auggie_cli(auggie_bin, env)
+    if norm is None:
+        lnorm, lsrc, lattempts = _probe_auggie_local_files(env)
+        attempts.extend(lattempts)
+        if lnorm is not None:
+            norm, source = lnorm, lsrc
+
+    available = bool(auggie_bin or any(a["cmd"].startswith("local:") for a in attempts))
+    parsed = bool(norm is not None and norm.get("used_ratio") is not None)
+    if source is None:
+        source = "unavailable"
+    result = {
+        "available": available,
+        "parsed": parsed,
+        "source": source,
+        "credits_used": norm["credits_used"] if norm else None,
+        "credits_ceiling": norm["credits_ceiling"] if norm else None,
+        "credits_remaining": norm["credits_remaining"] if norm else None,
+        "used_ratio": norm["used_ratio"] if norm else None,
+        "reset_at": norm["reset_at"] if norm else None,
+        "probe_attempts": attempts,
+        "updated_at_epoch": round(now, 3),
+    }
+
+    if available:
+        try:
+            os.makedirs(sdir, mode=0o700, exist_ok=True)
+            tmp = cache_path + ".tmp.%d" % os.getpid()
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(result, fh, indent=2)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return result
+
+
+def classify_auggie_band(used_ratio, prefs=None):
+    """Classify Auggie credit usage ratio into `(band, action, max_workers, routine_only)`."""
+    prefs = prefs or {}
+    pacing = prefs.get("pacing") or {}
+    alignment = prefs.get("alignment") or {}
+    res_7d = float(pacing.get("reserve_7d", 0.95))
+    con_7d = float(pacing.get("conserve_max_7d", 0.85))
+    steady_5h = float(pacing.get("steady_max_5h", 0.65))
+    frac = max(0.0, min(1.0, float(used_ratio)))
+    if frac >= res_7d:
+        return {
+            "band": "reserve",
+            "max_workers": 0,
+            "routine_only": True,
+            "action": "finish atomic commit, update sitting charter, and pause until Auggie credits reset",
+        }
+    if frac >= con_7d:
+        return {
+            "band": "conserve",
+            "max_workers": 1,
+            "routine_only": bool(pacing.get("routine_pivot_in_conserve", True)),
+            "action": "step down model tier and pivot to well-scoped implementation and NICE_TO_HAVE.md items",
+        }
+    if frac >= steady_5h:
+        cd = int(pacing.get("paced_cooldown_seconds", 90))
+        return {
+            "band": "paced",
+            "max_workers": 1,
+            "routine_only": False,
+            "action": "1 serial worker, fast workhorse builds, %ds cooldown between packets" % cd,
+        }
+    return {
+        "band": "steady",
+        "max_workers": int(alignment.get("max_parallel_workers", 1)),
+        "routine_only": False,
+        "action": "continue",
+    }
 
 
 def _extract_groups(raw):
@@ -747,7 +1199,7 @@ def _count_open_gates(env=None):
 
 
 def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcript_path=None,
-                          env=None, model=None, agy_pid=None, launch_id=None, parent_cid=None):
+                          env=None, model=None, agy_pid=None, launch_id=None, parent_cid=None, host=None):
     env = os.environ if env is None else env
     try:
         raw_cwd = os.getcwd()
@@ -758,7 +1210,19 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     clean_ws = "" if (not raw_ws or is_ignored_workspace_path(raw_ws, env)) else os.path.abspath(raw_ws)
     prefs, _layers = load_merged_preferences(cwd=pref_cwd, env=env)
     ttl = int((prefs.get("pacing") or {}).get("cache_ttl_seconds", 180))
-    raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
+    explicit_host = (host or "").strip().lower()
+    if explicit_host == "auto":
+        explicit_host = ""
+    cfg_host = str(((prefs.get("defaults") or {}).get("host") or "")).strip().lower()
+    env_host = str(env.get("AGENTIK_HOST") or "").strip().lower()
+    active_host = explicit_host or env_host or ("" if cfg_host == "auto" else cfg_host)
+    if not active_host and (env.get("AUGGIE_SESSION_ID") or env.get("AUGMENT_SESSION_ID")):
+        active_host = "auggie"
+    if active_host == "auggie" and not env.get("AGENTIK_AGY_USAGE_JSON"):
+        raw_usage, source = None, "unavailable"
+    else:
+        raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
+    auggie_usage = read_auggie_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     meter = read_meter(conversation_id=conversation_id, env=env)
     eff_parent = (
         parent_cid
@@ -767,6 +1231,16 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     )
     active_model = model or (meter or {}).get("model") or env.get("ANTIGRAVITY_MODEL")
     band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
+    if active_host == "auggie" and auggie_usage.get("used_ratio") is not None:
+        aug_cls = classify_auggie_band(auggie_usage["used_ratio"], prefs=prefs)
+        band_info.update({
+            "band": aug_cls["band"],
+            "bucket": "auggie",
+            "source_available": True,
+            "max_workers": aug_cls["max_workers"],
+            "routine_only": aug_cls["routine_only"],
+            "action": aug_cls["action"],
+        })
     if transcript_path or (conversation_id and meter is None):
         meter, _ = update_meter(
             conversation_id=conversation_id,
@@ -807,8 +1281,11 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     return {
         "schema": "agentik.harness.band/1",
         "ok": True,
+        "host": active_host or "auto",
         "usage_source": source,
         "band": band_info,
+        "auggie_usage": auggie_usage,
+        "probe_attempts": list(auggie_usage.get("probe_attempts") or []),
         "context": meter,
         "open_gates": _count_open_gates(env=env),
         "open_questions": _count_open_questions(clean_ws) if clean_ws else 0,
@@ -819,7 +1296,15 @@ def format_band_markdown(snap):
     b = snap["band"]
     c = snap["context"]
     buckets = b.get("buckets") or {}
-    if b.get("source_available") and b.get("used_5h") is not None:
+    aug = snap.get("auggie_usage") if isinstance(snap.get("auggie_usage"), dict) else {}
+    if aug.get("used_ratio") is not None:
+        aug_part = "auggie %d%%" % int(round(aug["used_ratio"] * 100))
+    elif aug.get("available") or snap.get("host") == "auggie":
+        aug_part = "auggie ?"
+    else:
+        aug_part = None
+
+    if b.get("used_5h") is not None:
         if "gemini" in buckets and "claude" in buckets:
             act = b.get("bucket") if b.get("bucket") in ("claude", "gemini") else "gemini"
             other = "gemini" if act == "claude" else "claude"
@@ -839,6 +1324,10 @@ def format_band_markdown(snap):
                 int(round((b["used_7d"] or 0.0) * 100)),
                 b.get("reset_5h_in") or "n/a",
             )
+        if aug_part:
+            quota_part = "%s · %s" % (quota_part, aug_part)
+    elif aug_part:
+        quota_part = aug_part
     else:
         quota_part = "usage unprobed"
     ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
@@ -864,7 +1353,11 @@ def format_band_markdown(snap):
 def cmd_band(args, out, err):
     _ = err
     snap = collect_band_snapshot(
-        cwd=args.repo, refresh=args.refresh, model=getattr(args, "model", None)
+        cwd=args.repo,
+        refresh=args.refresh,
+        model=getattr(args, "model", None),
+        host=getattr(args, "host", None),
+        env=getattr(args, "_env", None),
     )
     if args.json:
         out.write(json.dumps(snap, indent=2) + "\n")

@@ -200,7 +200,8 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     """Apply the `Stop` handover predicates; return `(fire, why)`.
 
     `why` names the first failing predicate (`below-respawn`, `termination`,
-    `not-idle`, `continuation`, `latched`, `swarm-active`, `opt-out`) or, when
+    `not-idle`, `continuation`, `latched`, `swarm-active`, `opt-out`,
+    `bare-interactive`) or, when
     `fire` is true, the trigger: `respawn`, `wave-boundary` for a `/swarm`
     coordinator whose roster is closed (or whose new wave was refused) past the wave
     cutoff, or `drain-cap` when live workers have outlasted the drain ceiling.
@@ -229,8 +230,12 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     mode = _session_mode(env, meter)
     if mode == "unattended" and not ctx_cfg.get("auto_handover_unattended", True):
         return False, "opt-out"
-    if mode == "interactive" and not charter and not ctx_cfg.get("auto_handover_interactive", True):
-        return False, "opt-out"
+    if mode == "interactive" and not charter:
+        if "auto_handover_interactive" in ctx_cfg and ctx_cfg.get("auto_handover_interactive") is not None:
+            if not ctx_cfg.get("auto_handover_interactive"):
+                return False, "opt-out"
+        elif not is_interactive_wrapper(env):
+            return False, "bare-interactive"
     if past_drain:
         return True, "drain-cap"
     return True, ("respawn" if at_respawn else "wave-boundary")
@@ -592,17 +597,34 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
-        notices.append(
-            "Agentik context meter reached RESPAWN (%dk/%dk tokens). Do not compact: bring the "
-            "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
-            "handover, then run `agentik harness respawn --charter <charter.md>` or "
-            "`agentik harness respawn --ephemeral`; the Stop hook hands over automatically when a "
-            "turn ends idle."
-            % (
-                int(round(ctx_info.get("estimated_tokens", 0) / 1000.0)),
-                int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0)),
-            )
+        bare_interactive = (
+            _session_mode(env, ctx_info) == "interactive"
+            and not is_interactive_wrapper(env)
+            and not resolve_handover_target(cwd, ctx_info)
+            and not ctx_cfg.get("auto_handover_interactive")
         )
+        tok_k = int(round(ctx_info.get("estimated_tokens", 0) / 1000.0))
+        ceil_k = int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0))
+        if bare_interactive:
+            callout += (
+                "\n\nAt %dk ceiling: finish current step, then run 'agentik harness respawn "
+                "--ephemeral' or start a fresh 'agentik harness session'." % ceil_k
+            )
+            notices.append(
+                "Agentik context meter reached RESPAWN (%dk/%dk tokens). Do not compact: bring the "
+                "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
+                "handover, then run `agentik harness respawn --charter <charter.md>` or "
+                "`agentik harness respawn --ephemeral`; automatic Stop handover is off in bare "
+                "interactive tabs, so run respawn yourself when ready." % (tok_k, ceil_k)
+            )
+        else:
+            notices.append(
+                "Agentik context meter reached RESPAWN (%dk/%dk tokens). Do not compact: bring the "
+                "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
+                "handover, then run `agentik harness respawn --charter <charter.md>` or "
+                "`agentik harness respawn --ephemeral`; the Stop hook hands over automatically when a "
+                "turn ends idle." % (tok_k, ceil_k)
+            )
     elif mark_name == "RESPAWN" and handover_state == "requested":
         notices.append(
             "Agentik handover was requested at RESPAWN but no successor is recorded: finish it with "

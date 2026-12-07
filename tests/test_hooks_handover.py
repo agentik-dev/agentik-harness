@@ -92,7 +92,8 @@ class StopHandoverTest(HookHandoverBase):
 
     def test_fires_once_with_ephemeral_instruction_and_latches(self):
         self.seed()
-        resp = self.stop()
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = self.stop()
         self.assertEqual(resp["decision"], "continue")
         reason = resp["reason"]
         handover = os.path.join(session_dir(CID), "handover.md")
@@ -125,6 +126,7 @@ class StopHandoverTest(HookHandoverBase):
             ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
             ("latched", {"successor_cid": SUCC}, {}),
             ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
+            ("bare-interactive", {}, {}),
         ]
         for idx, (why, meter_over, payload_over) in enumerate(cases):
             with self.subTest(why=why, idx=idx):
@@ -140,13 +142,14 @@ class StopHandoverTest(HookHandoverBase):
 
     def test_latch_holds_across_later_turns_even_if_meter_is_reset(self):
         self.seed()
-        self.assertEqual(self.stop()["decision"], "continue")
-        # The owner sends another prompt; continuationActive resets, the turn ends idle again.
-        self.assertEqual(self.stop()["decision"], "stop")
-        # Even a meter rewritten back to `none` cannot re-arm the handover.
-        patch_meter(CID, {"handover_state": "none"})
-        self.assertEqual(self.stop()["decision"], "stop")
-        self.assertEqual(self.stop(continuationActive=True)["decision"], "stop")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "continue")
+            # The owner sends another prompt; continuationActive resets, the turn ends idle again.
+            self.assertEqual(self.stop()["decision"], "stop")
+            # Even a meter rewritten back to `none` cannot re-arm the handover.
+            patch_meter(CID, {"handover_state": "none"})
+            self.assertEqual(self.stop()["decision"], "stop")
+            self.assertEqual(self.stop(continuationActive=True)["decision"], "stop")
 
     def test_compare_and_set_refuses_a_meter_changed_after_evaluation(self):
         self.seed(handover_state="completed", successor_cid=SUCC)
@@ -162,14 +165,16 @@ class StopHandoverTest(HookHandoverBase):
             self.assertEqual(self.stop()["decision"], "stop")
         self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
         patch_meter(CID, {"swarm_active": False, "swarm_worker_names": []})
-        self.assertEqual(self.stop()["decision"], "continue")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "continue")
 
     def test_failed_meter_write_returns_the_latch(self):
         self.seed()
-        with mock.patch.object(hooks, "modify_meter", side_effect=lambda cid, fn, env=None: (fn({}), None)[1]):
-            self.assertEqual(self.stop()["decision"], "stop")
-        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
-        self.assertEqual(self.stop()["decision"], "continue")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            with mock.patch.object(hooks, "modify_meter", side_effect=lambda cid, fn, env=None: (fn({}), None)[1]):
+                self.assertEqual(self.stop()["decision"], "stop")
+            self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+            self.assertEqual(self.stop()["decision"], "continue")
 
     def test_unsafe_or_missing_conversation_id_stops(self):
         self.assertEqual(handle_hook_event("Stop", {"terminationReason": "NO_TOOL_CALL"}, host="agy"),
@@ -205,17 +210,44 @@ class StopHandoverTest(HookHandoverBase):
         self.assertIn("the successor resumes `Next act` on its own", reason)
         os.environ["AGENTIK_SESSION_MODE"] = "interactive"
         self.seed("conv-env", session_mode="unattended")
-        self.assertIn("--mode interactive", self.stop("conv-env")["reason"])
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertIn("--mode interactive", self.stop("conv-env")["reason"])
 
     def test_interactive_opt_out_keeps_charters_and_unattended(self):
         self.write_config("context:\n  auto_handover_interactive: false\n")
         self.seed()
-        self.assertEqual(self.stop()["decision"], "stop")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "stop")
         self.seed("conv-loop", session_mode="unattended")
         self.assertEqual(self.stop("conv-loop")["decision"], "continue")
+        self.write_config("context:\n  auto_handover_interactive: true\n")
+        self.seed("conv-opt-in")
+        self.assertEqual(self.stop("conv-opt-in")["decision"], "continue")
         self.write_config("context:\n  auto_handover_unattended: false\n")
         self.seed("conv-loop2", session_mode="unattended")
         self.assertEqual(self.stop("conv-loop2")["decision"], "stop")
+
+    def test_bare_interactive_tab_stops_quietly_and_shows_banner_hint(self):
+        self.seed()
+        self.assertEqual(
+            evaluate_stop_handover(self.stop_payload(), read_meter(CID), {}, env={}, charter=None),
+            (False, "bare-interactive"),
+        )
+        self.assertEqual(self.stop()["decision"], "stop")
+        self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+
+        hint = (
+            "At 350k ceiling: finish current step, then run 'agentik harness respawn "
+            "--ephemeral' or start a fresh 'agentik harness session'."
+        )
+        for ev in ("SessionStart", "PreInvocation"):
+            resp = handle_hook_event(ev, {"conversationId": CID, "cwd": self.repo}, host="agy")
+            md = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertIn(hint, md, ev)
+
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            wrapped_md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+            self.assertNotIn(hint, wrapped_md)
 
 
 class SwarmWaveGuardTest(HookHandoverBase):
@@ -258,7 +290,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.swarm("kill", "w-1")
         self.assertEqual(self.stop()["decision"], "stop")
         self.swarm("kill", "w-2")
-        resp = self.stop()
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = self.stop()
         self.assertEqual(resp["decision"], "continue")
         state = os.path.join(session_dir(CID), "wave-state.json")
         self.assertIn("`%s`" % state, resp["reason"])
@@ -270,7 +303,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.swarm("add", "w")
         self.swarm("kill", "w")
         self.seed(tokens=250000)
-        resp = self.stop()
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = self.stop()
         self.assertEqual(resp["decision"], "continue")
         self.assertIn("the /swarm wave cutoff (245k) with no live workers", resp["reason"])
         self.assertEqual(read_meter(CID)["handover_kind"], "wave-boundary")
@@ -306,7 +340,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.assertFalse(meter.get("swarm_worker_names"))
         self.assertFalse(meter.get("swarm_waves"))
         self.seed(tokens=330000)
-        self.assertEqual(self.stop()["decision"], "continue")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "continue")
 
     def test_failed_kill_keeps_the_worker(self):
         self.seed(tokens=100000)
@@ -318,7 +353,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.seed(tokens=100000)
         self.swarm("add", "w", n=2)
         self.seed(tokens=455000)
-        resp = self.stop()
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = self.stop()
         self.assertEqual(resp["decision"], "continue")
         self.assertIn("the /swarm drain cap (450k) with workers still live", resp["reason"])
         self.assertIn("Live workers are still on this board (w-1, w-2)", resp["reason"])
@@ -331,7 +367,8 @@ class SwarmWaveGuardTest(HookHandoverBase):
         self.assertTrue(read_meter(CID)["swarm_wave_denied"])
         msg = self.pre_invocation()["injectSteps"][0]["systemMessage"]["systemMessage"]
         self.assertIn("wave boundary past the 245k cutoff", msg)
-        resp = self.stop()
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = self.stop()
         self.assertEqual(resp["decision"], "continue")
         self.assertIn("the /swarm wave cutoff (245k) with no live workers", resp["reason"])
 
@@ -545,7 +582,8 @@ class SwarmWorkerTest(HookHandoverBase):
             {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL",
              "input_tokens": 300000, "cache_read_tokens": 20000, "output_tokens": 10},
         ])
-        resp = handle_hook_event("Stop", self.stop_payload(transcriptPath=tpath), host="agy")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp = handle_hook_event("Stop", self.stop_payload(transcriptPath=tpath), host="agy")
         self.assertEqual(resp["decision"], "continue")
         self.assertNotIn("swarm_worker", read_meter(CID))
         self.assertFalse(hooks._is_board_message(task_note_quoting_board()))

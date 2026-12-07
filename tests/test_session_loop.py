@@ -474,3 +474,44 @@ class SessionLoopTest(HarnessBase):
             rc_bad, _, err_bad = self.run_cli("session")
             self.assertEqual(rc_bad, 2)
             self.assertIn("invalid $AGENTIK_HOST", err_bad)
+
+    def test_interactive_hop_passes_initial_prompt_once_and_marks_consumed(self):
+        patch_meter("conv-b", {"initial_prompt": "Read /x/handover.md and orient."})
+        self.set_plan([
+            {"cid": "conv-a", "successor": "conv-b", "exit": 0},
+            {"cid": "conv-b", "successor": "conv-c", "exit": 0,
+             "meter": {"initial_prompt": "Read /x/handover.md and orient.",
+                       "initial_prompt_consumed": True}},
+            {"cid": "conv-c", "exit": 0},
+        ])
+        s = self.sup(["--model", "pro"])
+        self.assertEqual(s.run(), 0)
+        calls = self.calls()
+        self.assertEqual(calls[0]["argv"], ["--model", "pro"])
+        self.assertEqual(
+            calls[1]["argv"],
+            ["--model", "pro", "-r", "conv-b", "-i", "Read /x/handover.md and orient."],
+        )
+        # On the next hop, -i from conv-b is stripped and conv-c has no initial_prompt.
+        self.assertEqual(calls[2]["argv"], ["--model", "pro", "-r", "conv-c"])
+
+        # Direct verification via exec_reattach that initial_prompt_consumed is persisted
+        # before the child starts and prevents replay on a later hop.
+        patch_meter("conv-d", {"initial_prompt": "Orient once."})
+        self.set_plan([{"cid": "conv-x", "successor": "conv-d", "exit": 0}])
+        os.remove(self.log)
+        s2 = self.sup([], exec_reattach=True)
+        exec_calls = []
+        with mock.patch("agentik_harness.session_loop.os.execvp", side_effect=lambda e, a: exec_calls.append((e, list(a)))):
+            self.assertEqual(s2.run(), 0)
+        self.assertEqual(exec_calls[0][1], [self.agy, "-r", "conv-d", "-i", "Orient once."])
+        self.assertTrue(read_meter("conv-d")["initial_prompt_consumed"])
+
+        os.remove(self.log)
+        self.set_plan([
+            {"cid": "conv-y", "successor": "conv-d", "exit": 0},
+            {"cid": "conv-d", "exit": 0},
+        ])
+        s3 = self.sup([])
+        self.assertEqual(s3.run(), 0)
+        self.assertEqual(self.calls()[1]["argv"], ["-r", "conv-d"])

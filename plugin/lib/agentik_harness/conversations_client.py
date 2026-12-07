@@ -392,8 +392,11 @@ def _respawn_repo(args, meter, env, charter=None):
     return "."
 
 
-def _attach_command(repo, cid):
-    return "cd %s && agy -r %s" % (shlex.quote(repo), cid)
+def _attach_command(repo, cid, initial_prompt=None):
+    cmd = "cd %s && agy -r %s" % (shlex.quote(repo), cid)
+    if initial_prompt:
+        cmd += " -i %s" % shlex.quote(initial_prompt)
+    return cmd
 
 
 def _fallback_command(repo, source_path):
@@ -508,8 +511,9 @@ def cmd_respawn(args, out, err):
         if getattr(args, "archive", False):
             pred_update["annotations"]["archived"] = True
 
+    create_prompt = None if mode == "interactive" else prompt_text
     res, failure = create_spawned_conversation(
-        prompt_text=prompt_text,
+        prompt_text=create_prompt,
         title=title,
         model=model,
         project_id=getattr(args, "project_id", None),
@@ -528,6 +532,8 @@ def cmd_respawn(args, out, err):
         "repo": repo,
         "warnings": warnings,
     }
+    if mode == "interactive":
+        plan["initial_prompt"] = prompt_text
 
     if args.dry_run:
         doc = dict(res or {})
@@ -581,7 +587,7 @@ def cmd_respawn(args, out, err):
             "handover_error": None,
         }, env=env)
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
-    patch_meter(new_cid, {
+    new_meter_fields = {
         "predecessor_cid": cid,
         "workspace": seeded_ws,
         "handover_path": source_path,
@@ -589,9 +595,23 @@ def cmd_respawn(args, out, err):
         "handover_state": "none",
         "session_mode": mode,
         "tags": ["agentik", "respawn"],
-    }, env=env)
+    }
+    if mode == "interactive":
+        new_meter_fields["initial_prompt"] = prompt_text
+    patch_meter(new_cid, new_meter_fields, env=env)
+    if mode == "interactive":
+        ip_path = os.path.join(session_dir(new_cid, env), "initial-prompt.txt")
+        fd = os.open(ip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(prompt_text)
+        os.chmod(ip_path, 0o600)
 
-    attach = _attach_command(repo, new_cid)
+    attach_prompt = (
+        "Read %s and orient (3-line summary, wait for instruction)." % source_path
+        if mode == "interactive"
+        else None
+    )
+    attach = _attach_command(repo, new_cid, initial_prompt=attach_prompt)
     if args.json:
         doc = dict(plan)
         doc.update({"ok": True, "successor_cid": new_cid, "handover_state": "completed",

@@ -8,6 +8,7 @@ from . import VERSION
 from .band import cmd_band
 from .conversations_client import cmd_respawn, cmd_spawn
 from .decisions_bridge import cmd_ask, cmd_render
+from .exec_run import cmd_exec
 from .hooks import cmd_hook
 from .plug import cmd_describe
 from .run_bounded import cmd_run_bounded
@@ -39,6 +40,7 @@ HARNESS_ONLY_SUMMARIES = {
     "hook": "handle Antigravity and Auggie lifecycle hooks",
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
     "session": "launch the configured host session (agy, claude, or auggie) with in-tab handover reattachment",
+    "exec": "run one non-interactive prompt via subscription, api, or local lane",
 }
 
 SUITE_VERB_SUMMARIES = {
@@ -108,6 +110,7 @@ HARNESS_ONLY_VERBS = {
     "run-bounded": cmd_run_bounded,
     "session": cmd_session,
     "start": cmd_session,
+    "exec": cmd_exec,
 }
 
 VERBS = dict(HARNESS_ONLY_VERBS)
@@ -277,6 +280,34 @@ def build_parser():
                         help="rotations allowed per 24 h (default 12)")
     p_sess.add_argument("--agy", default=None, metavar="BIN", help="agy binary (default: $AGY_BIN or PATH)")
     p_sess.add_argument("agy_args", nargs=argparse.REMAINDER, metavar="-- HOST-ARGS")
+
+    p_exec = subs.add_parser(
+        "exec",
+        help=HARNESS_ONLY_SUMMARIES["exec"],
+        description=(
+            "Run one prompt in non-interactive mode across subscription (`claude -p` or "
+            "`agy -p`), `api` (`agentik-agents fanout`), or `local` (`agentik-agents local`), "
+            "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
+        ),
+    )
+    p_exec.add_argument(
+        "--host", choices=("auto", "claude", "agy"), default=None,
+        help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
+    )
+    p_exec.add_argument(
+        "--lane", choices=("subscription", "api", "local"), default=None,
+        help="execution lane (default: $AGENTIK_LANE > subscription)",
+    )
+    p_exec.add_argument("--label", default=None, help="short label for run record and observer")
+    p_exec.add_argument("--cwd", default=None, help="working directory (default: current directory)")
+    p_exec.add_argument("--model", default=None, help="model override for subscription or local host")
+    p_exec.add_argument("--profile", default=None, help="agentik-agents shard type for --lane api (default: review)")
+    p_exec.add_argument("--budget-usd", type=float, default=None, metavar="USD",
+                        help="budget ceiling in USD for --lane api (default: 1.0)")
+    p_exec.add_argument("--dry-run", action="store_true",
+                        help="validate inputs and print resolved plan without spawning or writing state")
+    p_exec.add_argument("--json", action="store_true", help="emit structured JSON output or plan")
+    p_exec.add_argument("prompt_words", nargs="*", metavar="[--] PROMPT")
 
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")

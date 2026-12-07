@@ -75,7 +75,12 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `usage.completion`: usage: `{prog}` completion zsh|bash [flags]
 - `flag.json`: Print one JSON object on stdout, and nothing else there.
 - `flag.quiet`: Print no hints and no progress.
+- `flag.plain`: Emit plain text with zero escapes, zero decorative rules, and no redraw.
+- `flag.force_color`: Emit SGR color even on pipes or when NO_COLOR is set.
 - `flag.no_color`: Print no colour, on a terminal too.
+- `flag.ascii_mode`: Use 1-column ASCII marks instead of UTF-8 glyphs.
+- `flag.accessible`: Emit one static line per state change with no live redraw.
+- `flag.no_input`: Disable interactive menus and prompts.
 - `flag.help`: Show the usage and the flags.
 - `flag.dry_run`: Show the plan, and write nothing.
 - `flag.yes`: Write without asking first.
@@ -140,6 +145,7 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `err.flag`: `{flag}` is not a flag
 - `err.flag.of`: `{flag}` is not a flag of `{verb}`
 - `err.flag.version`: --version takes no verb and no --help
+- `err.surface.both`: --json and --plain name two surfaces: give one
 - `err.extra`: `{verb}` takes no name; `{word}` is one more
 - `err.extra.one`: `{verb}` takes one name; `{word}` is one more
 - `err.version`: `{tool}` has no version: `{path}` cannot be read
@@ -666,10 +672,12 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `doctor.group.one`: 1 check
 - `doctor.part.failed`: `{n}` failed
 - `doctor.part.warned`: `{n}` to look at
+- `doctor.part.unknown`: `{n}` unknown
 - `doctor.part.ok`: `{n}` ok
 - `doctor.part.waiting`: (`{n}` waiting on the rest)
 - `doctor.fold`: `{fact}`: `{subjects}`
 - `doctor.total`: `{failed}` failed, `{warned}` to look at, `{ok}` ok.
+- `doctor.total.unknown`: `{failed}` failed, `{warned}` to look at, `{unknown}` unknown, `{ok}` ok.
 - `doctor.done`: This machine is set up.
 - `doctor.fix`: fix: `{command}`
 - `doctor.slash`: in Claude Code: `{command}`

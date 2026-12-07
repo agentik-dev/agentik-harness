@@ -207,8 +207,6 @@ def _sessions(t, obj, part, hand, sources, slots):
         head.append(t.text("status.count", n=quiet, word="quiet") if busy
                     else one(t, "status.helpers", quiet, word="quiet"))
     first = ", ".join(head)
-    if part.get("ended"):
-        first += "; " + t.text("status.sessions.ended", n=part["ended"], window=window)
     rows = []
     for s in live:
         ctx = context(s.get("context"))
@@ -218,12 +216,16 @@ def _sessions(t, obj, part, hand, sources, slots):
         waits = s.get("state") == "idle" and helpers.get("busy")
         state = one(t, "status.waits", helpers["busy"]) if waits else shown(s.get("state"))
         rest = _helpers(t, helpers, bool(waits))
+        cells = [shown(s.get("name")), ctx, one(t, "status.turns", s.get("turns")), state]
         if rest:
-            state += "; " + ", ".join(rest)
-        rows.append(row([shown(s.get("name")), ctx, one(t, "status.turns", s.get("turns")), state]))
+            cells.append(", ".join(rest))
+        rows.append(row(cells))
     for p in past:
         rows.append(row([shown(p.get("id"))[:8], "", "", t.text("status.past", window=window)]))
-    rows = [row(first)] + capped(t, rows, _source(sources, "sessions"))
+    head_rows = [row(first)]
+    if part.get("ended"):
+        head_rows.append(row(t.text("status.sessions.ended", n=part["ended"], window=window), DIM))
+    rows = head_rows + capped(t, rows, _source(sources, "sessions"))
     if part.get("checked") is False and obj.get("fault") is None:  # a fault is said once, above
         rows.append(row(t.text("status.unchecked")))
     return rows
@@ -250,13 +252,13 @@ def _gate(t, obj, part, hand, sources, slots):
     if queued:
         head.append(t.text("status.gate.queued.alone" if alone else "status.gate.queued", n=len(queued)))
     first = ", ".join(head) or t.text("status.gate.idle")
+    rows = [row(first, whole=bool(alone))]
     last = mapping(part.get("last"))
     if last:
         code = last.get("exit")
         mid = "unknown" if code is None else "passed" if code == 0 else "failed"
         text = t.text("status.gate." + mid, name=shown(last.get("name")))
-        first += "; " + (t.text("status.cut", text=text, cut=last["cut"]) if last.get("cut") else text)
-    rows = [row(first, whole=bool(alone))]
+        rows.append(row(t.text("status.cut", text=text, cut=last["cut"]) if last.get("cut") else text, DIM))
     if alone and alone[0].get("remedy"):
         rows.append(row(t.text("status.see", remedy=alone[0]["remedy"]), DIM, True))
     jobs = []
@@ -272,7 +274,7 @@ def _gate(t, obj, part, hand, sources, slots):
             said.append(t.text("status.job.waits", wait=job["wait"]))
         if job.get("est_s") is not None:
             said.append(t.text("status.job.est", est=age(t, job["est_s"])))
-        jobs.append(row([t.text("status.job.queued"), _job(t, job), "; ".join(said)]))
+        jobs.append(row([t.text("status.job.queued"), _job(t, job), ", ".join(said)]))
     for job in red:
         jobs.append(row([t.text("status.job.red"), _job(t, job), _failed(t, job)]))
     return rows + capped(t, jobs, _source(sources, "gate"))
@@ -334,9 +336,9 @@ def _runs(t, obj, part, hand, sources, slots):
         if r.get("age_s") is not None:
             text = t.text("status.run.age", text=text, age=age(t, r["age_s"]))
         counts = [t.text("status.count", n=n, word=w) for w, n in mapping(r.get("rows")).items() if n]
-        if counts:
-            text += "; " + ", ".join(counts)
         rows.append(row(text))
+        if counts:
+            rows.append(row(", ".join(counts), DIM))
     return rows
 
 
@@ -377,7 +379,7 @@ def _rows(t, obj, part, hand, sources, slots):
             said.append(t.text("status.rows.gate." + mid, id=shown(gate.get("id"))))
         elif r.get("gate_read") not in (None, "ok"):
             said.append(t.text("status.rows.gate.unread"))
-        found.append(row([shown(r.get("row")), shown(r.get("level")), shown(r.get("state")), "; ".join(said)]))
+        found.append(row([shown(r.get("row")), shown(r.get("level")), shown(r.get("state")), ", ".join(said)]))
     source = _source(sources, "rows")
     fold = [row(t.text("status.rows.landed", n=landed, owing=owing, command=command(source)), DIM, True)] \
         if landed else []
@@ -394,7 +396,7 @@ def _owner(t, obj, part, hand, sources, slots):
         if n is not None and not isinstance(n, int):
             raise Wrong(n)
         said.append(t.text("status.owner.%s.uncounted" % half) if n is None else one(t, "status.owner." + half, n))
-    return [row("; ".join(said))]
+    return [row(s) for s in said]
 
 
 def _gone(gone, r):
@@ -490,12 +492,12 @@ def _part(t, obj, name, slots, label):
         rows = [row(t.text("status.part.absent", part=label))]
     elif state is None:
         rows = [row(t.text("status.part.stateless", part=label))]
-    elif state not in STATES:
-        rows = [row(t.text("status.part.unknown", part=label, state=shown(state)))]
-    elif state == "not read":
+    if state not in STATES:
+        return "unknown", [row(t.text("status.part.unknown", part=label, state=shown(state)))]
+    if state == "not read":
         rows = _gave_nothing(t, sources, True)
-    else:
-        rows = BUILD[name](t, obj, p, hand, sources, slots) + _gave_nothing(t, sources, False)
+        return "warn" if hand else "unknown", rows
+    rows = BUILD[name](t, obj, p, hand, sources, slots) + _gave_nothing(t, sources, False)
     said = state == "ok" or note  # read whole, or said to be read in part or not at all
     return "warn" if hand or not said else "note" if note else "ok", rows
 
@@ -512,7 +514,7 @@ def antigravity_part(t, obj, every=False):
         return
     label = t.text("status.label.antigravity")
     if not meters and not live_pids and not convs:
-        t.grid("note", label, [row(t.text("status.agy.none"))])
+        t.empty_section(label)
         return
     head_text = one(t, "status.agy.head", len(meters), live=len(live_pids))
     rows = [row(head_text)]

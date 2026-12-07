@@ -22,10 +22,17 @@ import json
 import os
 import re
 import select
+import signal
 import sys
+import threading
 import unicodedata
 
 from . import catalogue
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_USAGE = 2
+EXIT_UNKNOWN = 3
 
 RESET = "\x1b[0m"
 BOLD = "\x1b[1m"
@@ -428,6 +435,117 @@ def state_color_escape(state, mode_or_tier):
     return fg_escape(mode_or_tier, tok)
 
 
+def grade_exit(outcomes):
+    """Map check outcomes to 0 (ok/warn), 1 (fail), or 3 (unknown).
+
+    Fail (1) strictly outranks Unknown (3), which outranks OK/Warn (0).
+    """
+    if outcomes is None:
+        return EXIT_OK
+    if isinstance(outcomes, (str, dict)):
+        items = (outcomes,)
+    else:
+        items = outcomes
+    has_fail = False
+    has_unknown = False
+    for item in items:
+        if isinstance(item, dict):
+            st = item.get("state", item.get("outcome", item.get("status", "")))
+        elif isinstance(item, (tuple, list)):
+            st = item[0] if item else ""
+        else:
+            st = item
+        if isinstance(st, int) and not isinstance(st, bool):
+            if st == EXIT_FAIL:
+                has_fail = True
+            elif st == EXIT_UNKNOWN:
+                has_unknown = True
+            continue
+        s = str(st or "").strip().lower()
+        if s in ("fail", "broken", "failed", "refused", "error"):
+            has_fail = True
+        elif s in ("unknown", "unread", "unchecked"):
+            has_unknown = True
+    if has_fail:
+        return EXIT_FAIL
+    if has_unknown:
+        return EXIT_UNKNOWN
+    return EXIT_OK
+
+
+_GLOBAL_BOOL_FLAGS = {
+    "--plain": "plain",
+    "--json": "json_mode",
+    "--no-color": "no_color",
+    "--color": "force_color",
+    "--ascii": "ascii_mode",
+    "--accessible": "accessible",
+    "--no-input": "no_input",
+}
+
+
+def _parse_bool_flag(name, raw):
+    val = str(raw).strip().lower()
+    if val in ("1", "true", "t", "yes", "y"):
+        return True
+    if val in ("0", "false", "f", "no", "n"):
+        return False
+    raise ValueError("refused: %s expects a boolean value, got %r" % (name, raw))
+
+
+def parse_global_flags(argv, env=None):
+    """Extract global CLI flags from argv and return (flags, rest).
+
+    Handles --plain, --color, --no-color, --ascii, --accessible, --no-input,
+    and --json (including --flag=true|false). Refuses --plain and --json
+    together with ValueError for exit 2. Stops scanning at `--`.
+    """
+    env = {} if env is None else env
+    flags = {
+        "plain": False,
+        "json_mode": False,
+        "no_color": bool(env.get("NO_COLOR")),
+        "force_color": False,
+        "ascii_mode": False,
+        "accessible": _is_accessible_env(env),
+        "no_input": False,
+    }
+    rest = []
+    args = list(argv or ())
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            rest.extend(args[i:])
+            break
+        if "=" in arg and arg.startswith("--"):
+            name, val = arg.split("=", 1)
+            key = _GLOBAL_BOOL_FLAGS.get(name)
+            if key is not None:
+                b = _parse_bool_flag(name, val)
+                flags[key] = b
+                if name == "--color" and b:
+                    flags["no_color"] = False
+                elif name == "--no-color" and b:
+                    flags["force_color"] = False
+                i += 1
+                continue
+        key = _GLOBAL_BOOL_FLAGS.get(arg)
+        if key is not None:
+            flags[key] = True
+            if arg == "--color":
+                flags["no_color"] = False
+            elif arg == "--no-color":
+                flags["force_color"] = False
+            i += 1
+            continue
+        rest.append(arg)
+        i += 1
+    if flags["plain"] and flags["json_mode"]:
+        raise ValueError("refused: --json and --plain are two surfaces; give one")
+    return flags, rest
+
+
 GAP = "  "
 LEAD = 6  # a value not ours to break stands whole at this column under its line (design/23 V11)
 FALLBACK_WIDTH = 80
@@ -439,7 +557,7 @@ FINDING_WIDTH = 60
 WIRE_WIDTH = 120
 ZERO_WIDTH = ("Mn", "Me", "Cf")
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f]")
-JSON_CONTROL = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f]")  # a line break survives, escaped
+JSON_CONTROL = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f]")  # \t and \n survive as valid JSON escapes
 
 
 LINE_CONTROL = re.compile("[\u2028\u2029\u202a-\u202e\u2066-\u2069]")  # line and direction controls
@@ -580,10 +698,9 @@ def fit(text, room, mark):
 
 
 def _cleaned(obj):
-    """For --json: control characters removed but the line break, which json.dumps writes as
-    the two characters of its escape, so a tool's block of lines keeps its shape."""
+    """For --json: ANSI escape sequences and C0/C1 control bytes removed outside \\n and \\t."""
     if isinstance(obj, str):
-        return JSON_CONTROL.sub("", obj)
+        return JSON_CONTROL.sub("", ESCAPE.sub("", obj))
     if isinstance(obj, dict):
         return {clean(k): _cleaned(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -928,6 +1045,1110 @@ def format_refusal_card(label="server", state="", thing="", chosen=False, state_
     return out
 
 
+HIDE_CURSOR = "\033[?25l"
+SHOW_CURSOR = "\033[?25h"
+SYNC_BEGIN = "\033[?2026h"
+SYNC_END = "\033[?2026l"
+ERASE_LINE = "\033[2K"
+ERASE_DOWN = "\033[J"
+
+
+def _cursor_up(n):
+    return "\033[%dA" % n if n > 0 else ""
+
+
+def _rows_at(text, width):
+    if not width or width <= 0:
+        return 1
+    cols = measure(text)
+    if cols <= 0:
+        return 1
+    return (cols + width - 1) // width
+
+
+def format_progress_bar(done, total, width=20, mode=None, nums=""):
+    """Render a bounded progress bar strictly when total > 0; return nums (or '') otherwise."""
+    nums_str = clean(nums) if nums else ""
+    if total is None or total <= 0:
+        return nums_str
+    m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_SCREEN, color=False)
+    g = glyphs_for(m)
+    w = max(int(width), 0)
+    if nums_str:
+        room = w - measure(nums_str) - 1
+        if room < 3:
+            return nums_str
+    else:
+        room = w
+        if room < 1:
+            return ""
+    clamped = min(max(int(done or 0), 0), int(total))
+    filled = (room * clamped) // int(total)
+    if clamped > 0 and filled == 0 and room >= 2:
+        filled = 1
+    left = room - filled
+    done_part = paint_token(g.bar_done * filled, TokenAccent, m) if filled > 0 else ""
+    left_part = paint_token(g.bar_left * left, TokenRule, m) if left > 0 else ""
+    track = done_part + left_part
+    if nums_str:
+        return track + " " + nums_str
+    return track
+
+
+class LiveRegion:
+    """Atomic DEC Mode 2026 live terminal region with cursor hide/restore and static fallback."""
+
+    def __init__(self, stream=None, mode=None, width=None, cursor=True, install_signals=False):
+        if isinstance(stream, Term):
+            self._stream = stream.err
+        elif isinstance(stream, _Stream):
+            self._stream = stream
+        elif stream is None:
+            self._stream = _Stream(sys.stderr, False)
+        else:
+            self._stream = _Stream(stream, False)
+        self.mode = mode if isinstance(mode, Mode) else self._stream.mode
+        self._width_src = width
+        self.cursor = bool(cursor)
+        self._install_signals = bool(install_signals)
+        self._hidden = False
+        self._drawn = 0
+        self._closed = False
+        self._last_static = None
+        self._saved_handlers = {}
+        self.frame = 0
+
+    def _is_redrawing(self):
+        return self.mode.surface == SURFACE_SCREEN and self.mode.redraw
+
+    def _current_width(self):
+        w = None
+        if callable(self._width_src):
+            try:
+                w = self._width_src()
+            except Exception:
+                w = None
+        elif isinstance(self._width_src, int):
+            w = self._width_src
+        elif self._stream is not None:
+            w = self._stream.width()
+        return w if (w and w >= LEAST_WIDTH) else FALLBACK_WIDTH
+
+    def _write_raw(self, data):
+        if not data or self._stream is None or self._stream.gone:
+            return
+        self._stream.put(data, wait=True)
+        self._stream.flush()
+
+    def _ensure_signals(self):
+        if not self._install_signals or self._saved_handlers or not self._is_redrawing():
+            return
+        if threading.current_thread() is not threading.main_thread():
+            return
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        for name in ("SIGTSTP", "SIGCONT"):
+            sig = getattr(signal, name, None)
+            if sig is not None:
+                sigs.append(sig)
+        for sig in sigs:
+            try:
+                prev = signal.getsignal(sig)
+                self._saved_handlers[sig] = prev
+                if name_for_sig(sig) == "SIGTSTP":
+                    signal.signal(sig, self._on_sigtstp)
+                elif name_for_sig(sig) == "SIGCONT":
+                    signal.signal(sig, self._on_sigcont)
+                else:
+                    signal.signal(sig, self._on_term_signal)
+            except (ValueError, OSError):
+                pass
+
+    def _uninstall_signals(self):
+        if not self._saved_handlers:
+            return
+        if threading.current_thread() is threading.main_thread():
+            for sig, prev in list(self._saved_handlers.items()):
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
+        self._saved_handlers.clear()
+
+    def _restore_cursor_now(self):
+        if self._hidden:
+            self._hidden = False
+            self._write_raw(SHOW_CURSOR)
+
+    def _on_term_signal(self, signum, _frame):
+        prev = self._saved_handlers.get(signum)
+        self._restore_cursor_now()
+        self._uninstall_signals()
+        if prev is signal.default_int_handler:
+            raise KeyboardInterrupt
+        if callable(prev):
+            prev(signum, _frame)
+            return
+        if prev == signal.SIG_DFL and hasattr(signal, "raise_signal"):
+            signal.raise_signal(signum)
+
+    def _on_sigtstp(self, signum, _frame):
+        prev = self._saved_handlers.get(signum)
+        self._restore_cursor_now()
+        if threading.current_thread() is threading.main_thread():
+            try:
+                signal.signal(signum, signal.SIG_DFL if prev is None else prev)
+            except (ValueError, OSError):
+                pass
+        if hasattr(signal, "raise_signal"):
+            signal.raise_signal(signum)
+
+    def _on_sigcont(self, signum, _frame):
+        prev = self._saved_handlers.get(signum)
+        if self._is_redrawing() and self.cursor and not self._closed and self._drawn > 0 and not self._hidden:
+            self._write_raw(HIDE_CURSOR)
+            self._hidden = True
+        if callable(prev):
+            prev(signum, _frame)
+
+    def _norm_lines(self, lines):
+        if lines is None:
+            return []
+        if isinstance(lines, str):
+            return lines.splitlines()
+        return [str(ln) for ln in lines]
+
+    def _build_replace(self, lines, region_len, width):
+        parts = []
+        if self._drawn > 0:
+            parts.append(_cursor_up(self._drawn))
+        total_rows = 0
+        keep_rows = 0
+        start_region = len(lines) - region_len
+        for idx, line in enumerate(lines):
+            n = _rows_at(line, width)
+            parts.append(ERASE_DOWN if n > 1 else ERASE_LINE)
+            parts.append(line + "\n")
+            total_rows += n
+            if idx >= start_region:
+                keep_rows += n
+        extra = self._drawn - total_rows
+        if extra > 0:
+            if lines:
+                parts.append(ERASE_DOWN)
+            else:
+                parts.append((ERASE_LINE + "\n") * extra)
+                parts.append(_cursor_up(extra))
+        self._drawn = keep_rows
+        return "".join(parts)
+
+    def draw(self, lines, log=None):
+        """Render lines into the live region (DEC 2026 atomic redraw, or static lines off-TTY)."""
+        self._closed = False
+        log_lines = self._norm_lines(log)
+        region_lines = self._norm_lines(lines)
+        if not self._is_redrawing():
+            out = []
+            for ln in log_lines:
+                out.append(ln)
+            if region_lines and region_lines != self._last_static:
+                out.extend(region_lines)
+                self._last_static = list(region_lines)
+            if out:
+                self._write_raw("\n".join(out) + "\n")
+            self.frame += 1
+            return
+        self._ensure_signals()
+        width = self._current_width()
+        combined = log_lines + region_lines
+        hide = self.cursor and not self._hidden and bool(region_lines)
+        body = self._build_replace(combined, len(region_lines), width)
+        if not hide and not body:
+            return
+        buf = []
+        if hide:
+            buf.append(HIDE_CURSOR)
+            self._hidden = True
+        if body:
+            buf.append(SYNC_BEGIN)
+            buf.append(body)
+            buf.append(SYNC_END)
+        self._write_raw("".join(buf))
+        self.frame += 1
+
+    def update(self, label, state="active", done=None, total=None, elapsed="", detail="", log=None):
+        """Draw one status/progress line using spinner or static transition fallback."""
+        g = glyphs_for(self.mode)
+        lbl = clean(label)
+        det = clean(detail) if detail else ""
+        el = clean(elapsed) if elapsed else ""
+        st = str(state or "active").lower()
+        width = self._current_width()
+        if self._is_redrawing():
+            if st == "unknown":
+                mark = paint_token(g.unknown, TokenUnknown, self.mode)
+            elif st in STATE_TOKEN:
+                mark = paint_token(g.mark(st), STATE_TOKEN[st], self.mode)
+            else:
+                spin_char = g.spinner[self.frame % len(g.spinner)]
+                mark = paint_token(spin_char, TokenAccent, self.mode)
+            parts = [p for p in (lbl, det) if p]
+            if total is not None and total > 0 and st != "unknown":
+                clamped = min(max(int(done or 0), 0), int(total))
+                nums = "%d/%d" % (clamped, int(total))
+                used = measure(lbl) + measure(det) + measure(el) + 8
+                bar_w = max(12, min(28, width - used))
+                parts.append(format_progress_bar(clamped, total, width=bar_w, mode=self.mode, nums=nums))
+            left = ("%s %s" % (mark, "  ".join(parts))).rstrip(" ")
+            if el:
+                el_painted = paint_token(el, TokenMuted, self.mode)
+                gap = max(2, width - measure(left) - measure(el))
+                line = left + (" " * gap) + el_painted
+            else:
+                line = left
+            self.draw([line], log=log)
+            return
+        if st in STATE_TOKEN:
+            mark = paint_token(g.mark(st), STATE_TOKEN[st], self.mode)
+        else:
+            mark = paint_token(g.transition, TokenAccent, self.mode)
+        parts = [p for p in (lbl, det) if p]
+        if total is not None and total > 0 and st != "unknown":
+            clamped = min(max(int(done or 0), 0), int(total))
+            parts.append("%d/%d" % (clamped, int(total)))
+        if el:
+            parts.append(paint_token(el, TokenMuted, self.mode))
+        line = ("%s %s" % (mark, "  ".join(parts))).rstrip(" ")
+        self.draw([line], log=log)
+
+    def clear(self):
+        """Erase the live region and restore cursor visibility."""
+        if self._is_redrawing() and (self._drawn > 0 or self._hidden):
+            width = self._current_width()
+            body = self._build_replace([], 0, width)
+            buf = []
+            if body:
+                buf.append(SYNC_BEGIN)
+                buf.append(body)
+                buf.append(SYNC_END)
+            if self._hidden:
+                buf.append(SHOW_CURSOR)
+                self._hidden = False
+            if buf:
+                self._write_raw("".join(buf))
+        self._uninstall_signals()
+
+    def close(self, final_lines=None):
+        """Finalize the region with optional replacement lines and restore cursor visibility."""
+        lines = self._norm_lines(final_lines) if final_lines is not None else None
+        if lines is not None:
+            if self._is_redrawing():
+                width = self._current_width()
+                body = self._build_replace(lines, 0, width)
+                buf = []
+                if body:
+                    buf.append(SYNC_BEGIN)
+                    buf.append(body)
+                    buf.append(SYNC_END)
+                if self._hidden:
+                    buf.append(SHOW_CURSOR)
+                    self._hidden = False
+                if buf:
+                    self._write_raw("".join(buf))
+            elif lines:
+                self._write_raw("\n".join(lines) + "\n")
+        else:
+            self._restore_cursor_now()
+            self._drawn = 0
+        self._uninstall_signals()
+        self._closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
+
+def name_for_sig(sig):
+    for name in ("SIGTSTP", "SIGCONT", "SIGINT", "SIGTERM"):
+        if getattr(signal, name, None) == sig:
+            return name
+    return ""
+
+
+def _bold_fg_paint(text, token, mode):
+    if not text:
+        return ""
+    attr = bold_fg_escape(mode, token)
+    if not attr:
+        return text
+    return attr + text + RESET
+
+
+def _split_welcome_cmd(item):
+    if isinstance(item, dict):
+        step = clean(item.get("step", ""))
+        cmd = clean(item.get("command", ""))
+        gloss = clean(item.get("gloss", ""))
+    elif isinstance(item, (tuple, list)):
+        if len(item) >= 3:
+            step, cmd, gloss = clean(item[0]), clean(item[1]), clean(item[2])
+        elif len(item) == 2:
+            step, cmd, gloss = "", clean(item[0]), clean(item[1])
+        elif len(item) == 1:
+            step, cmd, gloss = "", clean(item[0]), ""
+        else:
+            return "", "", ""
+    else:
+        step, cmd, gloss = "", clean(item), ""
+    if not step:
+        m = re.match(r"^([0-9]+\.\s+)(.+)$", cmd)
+        if m:
+            step, cmd = m.group(1), m.group(2)
+    return step, cmd, gloss
+
+
+def _split_footer(item):
+    if isinstance(item, dict):
+        return clean(item.get("label", "")), clean(item.get("command", ""))
+    if isinstance(item, (tuple, list)):
+        lbl = clean(item[0]) if len(item) > 0 else ""
+        cmd = clean(item[1]) if len(item) > 1 else ""
+        return lbl, cmd
+    return "", clean(item)
+
+
+def _paint_walk_tokens(text, mode):
+    if not mode.color or not text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == " ":
+            j = i
+            while j < n and text[j] == " ":
+                j += 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if text[i] == "<":
+            end = text.find(">", i)
+            if end > i:
+                out.append(paint_token(text[i:end + 1], TokenWarn, mode))
+                i = end + 1
+                continue
+        if text[i] == "[":
+            end = _matching_bracket(text[i:])
+            if end >= 0:
+                out.append(_style_bracket_span(text[i:i + end + 1], mode))
+                i += end + 1
+                continue
+        j = i
+        while j < n and text[j] != " ":
+            j += 1
+        out.append(paint_token(text[i:j], TokenAccent, mode))
+        i = j
+    return "".join(out)
+
+
+def _matching_bracket(s):
+    depth = 0
+    for i, ch in enumerate(s):
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _style_bracket_span(span, mode):
+    if not mode.color:
+        return span
+    out = []
+    i = 0
+    n = len(span)
+    while i < n:
+        ch = span[i]
+        if ch in ("[", "]", "|"):
+            out.append(paint_token(ch, TokenMuted, mode))
+            i += 1
+        elif ch == " ":
+            j = i
+            while j < n and span[j] == " ":
+                j += 1
+            out.append(span[i:j])
+            i = j
+        elif ch == "<":
+            end = span.find(">", i)
+            if end > i:
+                out.append(paint_token(span[i:end + 1], TokenMuted, mode))
+                i = end + 1
+            else:
+                out.append(paint_token("<", TokenMuted, mode))
+                i += 1
+        else:
+            j = i
+            while j < n and span[j] not in (" ", "[", "]", "|", "<"):
+                j += 1
+            tok = span[i:j]
+            if tok.startswith("-"):
+                if "=" in tok:
+                    fp, vp = tok.split("=", 1)
+                    out.append(paint_token(fp, TokenInfo, mode) + paint_token("=" + vp, TokenMuted, mode))
+                else:
+                    out.append(paint_token(tok, TokenInfo, mode))
+            else:
+                out.append(paint_token(tok, TokenMuted, mode))
+            i = j
+    return "".join(out)
+
+
+def _style_syntax_tokens(text, mode, tool_name=""):
+    if not mode.color or not text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == " ":
+            j = i
+            while j < n and text[j] == " ":
+                j += 1
+            out.append(text[i:j])
+            i = j
+        elif ch == "[":
+            end = _matching_bracket(text[i:])
+            if end >= 0:
+                out.append(_style_bracket_span(text[i:i + end + 1], mode))
+                i += end + 1
+                continue
+            out.append(paint_token("[", TokenMuted, mode))
+            i += 1
+        elif ch == "<":
+            end = text.find(">", i)
+            if end > i:
+                out.append(paint_token(text[i:end + 1], TokenWarn, mode))
+                i = end + 1
+                continue
+            out.append(paint_token("<", TokenMuted, mode))
+            i += 1
+        else:
+            j = i
+            while j < n and text[j] not in (" ", "[", "<"):
+                j += 1
+            tok = text[i:j]
+            if tool_name and tok == tool_name:
+                out.append(_bold_fg_paint(tok, TokenAccent, mode))
+            elif tok.startswith("-"):
+                out.append(paint_token(tok, TokenInfo, mode))
+            else:
+                out.append(paint_token(tok, TokenMuted, mode))
+            i = j
+    return "".join(out)
+
+
+def _style_prose_tokens(text, mode):
+    if not mode.color or not text:
+        return text
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            end = text.find("`", i + 1)
+            if end > i:
+                out.append(paint_token(text[i:end + 1], TokenAccent, mode))
+                i = end + 1
+                continue
+        if ch == "<":
+            end = text.find(">", i)
+            if end > i + 1 and re.fullmatch(r"[A-Za-z0-9_:/-]{1,32}", text[i + 1:end]):
+                out.append(paint_token(text[i:end + 1], TokenMuted, mode))
+                i = end + 1
+                continue
+        if ch in ("-", "$") and (i == 0 or text[i - 1] in (" ", "(", "[")):
+            if ch == "$":
+                m = re.match(r"^\$[A-Z0-9_]{2,}", text[i:])
+                if m:
+                    out.append(paint_token(m.group(0), TokenInfo, mode))
+                    i += len(m.group(0))
+                    continue
+            elif text[i:].startswith("--"):
+                m = re.match(r"^--[a-z0-9]+(?:-[a-z0-9]+)*", text[i:])
+                if m:
+                    out.append(paint_token(m.group(0), TokenInfo, mode))
+                    i += len(m.group(0))
+                    continue
+            elif len(text) - i >= 2 and text[i + 1].isalpha() and (i + 2 == n or not text[i + 2].isalnum()):
+                out.append(paint_token(text[i:i + 2], TokenInfo, mode))
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _paint_exit_code(code_str, mode, bold=True):
+    tok_map = {"0": TokenOK, "1": TokenBroken, "2": TokenWarn, "3": TokenUnknown}
+    tok = tok_map.get(code_str, TokenMuted)
+    return _bold_fg_paint(code_str, tok, mode) if bold else paint_token(code_str, tok, mode)
+
+
+def _header_banner(name, tagline, version, mode, width):
+    if tagline:
+        left_plain = "%s: %s" % (name, tagline)
+        left_styled = paint_token(name, TokenTitle, mode) + paint_token(": " + tagline, TokenMuted, mode)
+    else:
+        left_plain = name
+        left_styled = paint_token(name, TokenTitle, mode)
+    lines = []
+    if version and measure(left_plain) + 2 + measure(version) <= width:
+        gap = width - measure(left_plain) - measure(version)
+        lines.append(left_styled + (" " * gap) + paint_token(version, TokenMuted, mode))
+    elif measure(left_plain) <= width or not tagline:
+        lines.append(left_styled)
+    else:
+        if version and measure(name) + 3 + measure(version) <= width:
+            gap = width - measure(name) - 1 - measure(version)
+            lines.append(paint_token(name + ":", TokenTitle, mode) + (" " * gap) + paint_token(version, TokenMuted, mode))
+        else:
+            lines.append(paint_token(name + ":", TokenTitle, mode))
+        for wl in _hang("  ", "  ", tagline, width):
+            lead = len(wl) - len(wl.lstrip(" "))
+            lines.append((" " * lead) + paint_token(wl.lstrip(" "), TokenMuted, mode))
+    lines.append(format_rule(mode, width, ""))
+    return lines
+
+
+def format_welcome(name="", version="", state="waiting", summary="", targets=(),
+                   target_suffix="", commands=(), footers=None, mode=None,
+                   width=FALLBACK_WIDTH):
+    """Format a compact (<=12 line) local-state-aware front-door welcome screen."""
+    m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
+    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    g = glyphs_for(m)
+    nm = clean(name)
+    ver = clean(version)
+    summ = clean(summary)
+    tgts = [clean(t) for t in (targets or ()) if clean(t)]
+    suf = clean(target_suffix)
+    cmds = [_split_welcome_cmd(c) for c in (commands or ())]
+    if footers is None:
+        foot_list = [("Every command", "%s help" % nm)] if nm else []
+    else:
+        foot_list = [_split_footer(f) for f in footers]
+
+    if m.surface != SURFACE_SCREEN:
+        out = []
+        head = (" ".join(p for p in (nm, ver) if p)).strip()
+        if head:
+            out.append(head)
+        plain_sum = summ + ", ".join(tgts) + suf
+        if plain_sum:
+            out.extend(_wrap(plain_sum, w))
+        max_col = max([columns(s + c) for s, c, _ in cmds] or [0])
+        fits = all((not gl) or (2 + max_col + 3 + columns(gl) <= w) for _, _, gl in cmds)
+        for stp, cmd, gl in cmds:
+            left = "  " + stp + cmd
+            if fits and gl:
+                pad = " " * (max_col - columns(stp + cmd) + 3)
+                out.append((left + pad + gl).rstrip(" "))
+            else:
+                out.append(left.rstrip(" "))
+        for lbl, cmd in foot_list:
+            prefix = (lbl + ": ") if lbl and not lbl.endswith((":", ": ")) else (lbl + " " if lbl.endswith(":") else lbl)
+            out.append(((prefix + cmd) if cmd else lbl.rstrip(": ")).rstrip(" "))
+        return out
+
+    out = []
+    if nm or ver:
+        out.extend(_header_banner(nm, "", ver, m, w))
+
+    if summ or tgts:
+        st_low = str(state or "waiting").lower()
+        if st_low in ("ok", "done", "healthy"):
+            mg, mtok = g.light_on, TokenOK
+        elif st_low == "unknown":
+            mg, mtok = g.unknown, TokenUnknown
+        elif st_low in ("fail", "broken", "failed", "refused", "unhealthy"):
+            mg, mtok = g.broken, TokenBroken
+        elif st_low in ("warn", "degraded", "attention", "drift", "held"):
+            mg, mtok = g.attention, TokenWarn
+        else:
+            mg, mtok = g.progress, TokenMuted
+        tokens = []
+        for word in summ.split():
+            tokens.append((word, word))
+        for idx, tgt in enumerate(tgts):
+            bt = _bold_fg_paint(tgt, TokenTitle, m)
+            if idx < len(tgts) - 1:
+                tokens.append((tgt + ",", bt + paint_token(",", TokenMuted, m)))
+            else:
+                tokens.append((tgt, bt))
+        for word in suf.split():
+            tokens.append((word, paint_token(word, TokenMuted, m)))
+        head_p = paint_token(mg, mtok, m) + " "
+        head_cols = columns(mg) + 1
+        pad = " " * head_cols
+        if not tokens:
+            out.append(paint_token(mg, mtok, m))
+        else:
+            cur_p = head_p + tokens[0][1]
+            cur_c = head_cols + columns(tokens[0][0])
+            for vis_w, painted_w in tokens[1:]:
+                wn = columns(vis_w)
+                if cur_c + 1 + wn > w:
+                    out.append(cur_p.rstrip(" "))
+                    cur_p = pad + painted_w
+                    cur_c = head_cols + wn
+                else:
+                    cur_p += " " + painted_w
+                    cur_c += 1 + wn
+            out.append(cur_p.rstrip(" "))
+
+    max_col = max([columns(s + c) for s, c, _ in cmds] or [0])
+    fits = all((not gl) or (2 + max_col + 3 + columns(gl) <= w) for _, _, gl in cmds)
+    for stp, cmd, gl in cmds:
+        left = "  " + paint_token(stp, TokenMuted, m) + _paint_walk_tokens(cmd, m)
+        if fits and gl:
+            pad = " " * (max_col - columns(stp + cmd) + 3)
+            out.append((left + pad + paint_token(gl, TokenMuted, m)).rstrip(" "))
+        else:
+            out.append(left.rstrip(" "))
+
+    foot_lines = []
+    for lbl, cmd in foot_list:
+        label_str = (lbl + ": ") if lbl and not lbl.endswith((":", ": ")) else (lbl + " " if lbl.endswith(":") else lbl)
+        if not cmd:
+            foot_lines.append(paint_token(label_str.rstrip(": "), TokenMuted, m))
+        elif columns(label_str) + columns(cmd) <= w:
+            foot_lines.append(paint_token(label_str, TokenMuted, m) + paint_token(cmd, TokenAccent, m))
+        else:
+            foot_lines.append(paint_token(label_str.rstrip(" "), TokenMuted, m))
+            foot_lines.append("  " + paint_token(cmd, TokenAccent, m))
+    if foot_lines:
+        if out and len(out) + 1 + len(foot_lines) <= 12:
+            out.append("")
+        out.extend(foot_lines)
+    return out
+
+
+def _wrap_at_col(lead, words, col, width):
+    if not words:
+        return [lead.rstrip(" ")]
+    lines = []
+    cur = lead
+    fresh = True
+    for word in words.split():
+        if fresh:
+            cur += word
+            fresh = False
+        elif measure(cur) + 1 + columns(word) <= width:
+            cur += " " + word
+        else:
+            lines.append(cur.rstrip(" "))
+            cur = (" " * col) + word
+    lines.append(cur.rstrip(" "))
+    return lines
+
+
+def format_help_index(name="", tagline="", version="", start_title="start here:",
+                      start_walk=(), groups_title="groups:", groups=(),
+                      command_usage=None, pointers=(), mode=None,
+                      width=FALLBACK_WIDTH):
+    """Format a scannable Level-1 help index (`<tool> help`)."""
+    m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
+    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    nm = clean(name)
+    tag = clean(tagline)
+    ver = clean(version)
+    lines = []
+    if nm and tag:
+        lines.extend(["%s: %s" % (nm, tag), ""])
+    elif nm:
+        lines.extend([nm, ""])
+
+    walk = [_split_welcome_cmd(c) for c in (start_walk or ())]
+    if start_title or walk:
+        if start_title:
+            lines.append(clean(start_title))
+        walk_col = max([columns(s + c) for s, c, _ in walk] or [0])
+        for stp, cmd, gl in walk:
+            left = stp + cmd
+            if not gl:
+                lines.append("  " + left)
+            else:
+                lead = "  " + left + (" " * (walk_col - columns(left) + 2))
+                lines.extend(_wrap_at_col(lead, gl, 2 + walk_col + 2, w))
+        lines.append("")
+
+    norm_groups = []
+    for item in (groups or ()):
+        if isinstance(item, dict):
+            norm_groups.append((clean(item.get("name", "")), clean(item.get("summary", ""))))
+        else:
+            norm_groups.append((clean(item[0]), clean(item[1]) if len(item) > 1 else ""))
+
+    prefix = ("  %s help " % nm) if nm else "  help "
+    max_g = max([len("flags")] + [columns(gname) for gname, _ in norm_groups])
+    topic_col = len(prefix) + max_g + 4
+
+    if norm_groups:
+        gt = clean(groups_title) or "more, by group:"
+        if not gt.endswith(":"):
+            gt += ":"
+        lines.append(gt)
+        name_w = max(topic_col - len(prefix), 1)
+        for gname, gsum in norm_groups:
+            lead = "%s%-*s" % (prefix, name_w, gname)
+            lines.extend(_wrap_at_col(lead, gsum, topic_col, w))
+
+    ptr_rows = []
+    if command_usage is not None:
+        _, ucmd, ugl = _split_welcome_cmd(command_usage)
+        if ucmd:
+            ptr_rows.append((ucmd, ugl))
+    for p in (pointers or ()):
+        _, pcmd, pgl = _split_welcome_cmd(p)
+        if pcmd:
+            ptr_rows.append((pcmd, pgl))
+    if ptr_rows:
+        if norm_groups:
+            lines.append("")
+        for pcmd, pgl in ptr_rows:
+            ctext = "  " + pcmd
+            pad_w = max(topic_col, columns(ctext) + 2)
+            lead = ctext + (" " * (pad_w - columns(ctext)))
+            if not pgl:
+                lines.append(ctext)
+            else:
+                lines.extend(_wrap_at_col(lead, pgl, pad_w, w))
+
+    if m.surface != SURFACE_SCREEN:
+        if m.ascii:
+            g = glyphs_for(m)
+            return [ln.replace("\u00b7", g.progress) for ln in lines]
+        return lines
+    return format_help_page(lines, version=ver, tool_name=nm, mode=m, width=w)
+
+
+def _infer_help_tool_name(raw_lines):
+    if len(raw_lines) > 1 and raw_lines[1] == "" and raw_lines[0] and not raw_lines[0].startswith(" "):
+        if ": " in raw_lines[0] and not raw_lines[0].startswith("usage: "):
+            nm, _ = raw_lines[0].split(": ", 1)
+            if re.fullmatch(r"[a-z][a-z0-9-]*", nm):
+                return nm
+    for ln in raw_lines:
+        if ln.startswith("usage: "):
+            first = ln[len("usage: "):].split(" ", 1)[0]
+            if re.fullmatch(r"[a-z][a-z0-9-]*", first):
+                return first
+        if ln.startswith("  ") and len(ln) > 2 and ln[2] != " ":
+            parts = ln.split()
+            if len(parts) >= 3 and parts[1] == "help" and re.fullmatch(r"[a-z][a-z0-9-]*", parts[0]):
+                return parts[0]
+    return ""
+
+
+def _split_col_gap(s):
+    in_q = False
+    i = 0
+    while i + 1 < len(s):
+        if s[i] == '"':
+            in_q = not in_q
+        if not in_q and s[i] == " " and s[i + 1] == " ":
+            j = i
+            while j < len(s) and s[j] == " ":
+                j += 1
+            if j < len(s):
+                return s[:i], s[i:j], s[j:], True
+            return "", "", "", False
+        i += 1
+    return "", "", "", False
+
+
+def _style_topic_summary(summary, mode):
+    if not mode.color:
+        return summary
+    parts = summary.split(",")
+    if len(parts) >= 2 or summary.strip().endswith(","):
+        if all((not p.strip()) or re.fullmatch(r"[a-z][a-z0-9-]*", p.strip()) for p in parts):
+            out = []
+            for idx, p in enumerate(parts):
+                out.append(p)
+                if idx < len(parts) - 1:
+                    out.append(paint_token(",", TokenMuted, mode))
+            return "".join(out)
+    return paint_token(summary, TokenMuted, mode)
+
+
+def _style_stanza_head(line, mode, has_verb=True):
+    if not mode.color:
+        return line
+    indent_n = len(line) - len(line.lstrip(" "))
+    indent = line[:indent_n]
+    rest = line[indent_n:]
+    if not rest:
+        return line
+    parts = [indent]
+    if has_verb:
+        verb, _, after = rest.partition(" ")
+        parts.append(_bold_fg_paint(verb, TokenAccent, mode))
+        rest = (" " + after) if after or " " in rest else ""
+    pos = 0
+    n = len(rest)
+    while pos < n:
+        ch = rest[pos]
+        if ch == " ":
+            j = pos
+            while j < n and rest[j] == " ":
+                j += 1
+            parts.append(rest[pos:j])
+            pos = j
+        elif ch == "[":
+            end = _matching_bracket(rest[pos:])
+            if end >= 0:
+                parts.append(_style_bracket_span(rest[pos:pos + end + 1], mode))
+                pos += end + 1
+                continue
+            parts.append(paint_token("[", TokenMuted, mode))
+            pos += 1
+        elif ch == "<":
+            end = rest.find(">", pos)
+            if end > pos:
+                parts.append(paint_token(rest[pos:end + 1], TokenMuted, mode))
+                pos = end + 1
+                continue
+            parts.append(paint_token("<", TokenMuted, mode))
+            pos += 1
+        else:
+            j = pos
+            while j < n and rest[j] not in (" ", "[", "<"):
+                j += 1
+            tok = rest[pos:j]
+            if tok.startswith("-"):
+                parts.append(paint_token(tok, TokenInfo, mode))
+            else:
+                parts.append(paint_token(tok, TokenMuted, mode))
+            pos = j
+    return "".join(parts)
+
+
+def format_help_page(text, version="", tool_name="", mode=None, width=FALLBACK_WIDTH,
+                     command_openings=None):
+    """Format Level-2/3 help text (`help <group>`, `help flags`, `<verb> --help`, `help all`).
+
+    Returns Plain text untouched (except ASCII middle-dot fallback) on Plain, and tiered
+    styled lines on Screen obeying `Visible(Screen) == NO_COLOR` byte-for-byte.
+    """
+    m = mode if isinstance(mode, Mode) else Mode(surface=SURFACE_PLAIN, color=False)
+    w = width if width and width >= LEAST_WIDTH else FALLBACK_WIDTH
+    if isinstance(text, str):
+        raw_lines = [ln.rstrip("\r") for ln in text.splitlines()]
+    else:
+        raw_lines = [str(ln).rstrip("\r") for ln in text]
+    if not raw_lines:
+        return []
+    g = glyphs_for(m)
+    if m.ascii:
+        raw_lines = [ln.replace("\u00b7", g.progress) for ln in raw_lines]
+    if m.surface != SURFACE_SCREEN:
+        return raw_lines
+
+    nm = clean(tool_name) or _infer_help_tool_name(raw_lines)
+    ver = clean(version)
+    out = []
+    section = ""
+    in_stanza = False
+    topic_col = 0
+    prev_trimmed = ""
+    openings = tuple(command_openings) if command_openings is not None else DEFAULT_COMMAND_OPENINGS
+
+    for idx, line in enumerate(raw_lines):
+        if line == "":
+            if section == "usage":
+                section = ""
+            in_stanza = False
+            topic_col = 0
+            prev_trimmed = ""
+            out.append("")
+            continue
+
+        if idx == 0 and len(raw_lines) > 1 and raw_lines[1] == "" and not line.startswith(" "):
+            if not line.startswith("usage: ") and ": " in line:
+                bname, tagline = line.split(": ", 1)
+                if re.fullmatch(r"[a-z][a-z0-9-]*", bname):
+                    out.extend(_header_banner(bname, tagline, ver, m, w))
+                    prev_trimmed = line
+                    continue
+
+        if line.startswith("usage: "):
+            section = "usage"
+            in_stanza = False
+            topic_col = 0
+            rest = line[len("usage: "):]
+            out.append(paint_token("usage:", TokenTitle, m) + " " + _style_syntax_tokens(rest, m, nm))
+            prev_trimmed = line.strip()
+            continue
+
+        if section == "usage" and line.startswith(" "):
+            indent_n = len(line) - len(line.lstrip(" "))
+            trimmed = line[indent_n:]
+            if trimmed.startswith(("[", "<", "-")) or (nm and trimmed.startswith(nm + " ")):
+                left, gap, right, ok = _split_col_gap(trimmed)
+                if ok and not right.startswith(("[", "<", "-")):
+                    out.append((" " * indent_n) + _style_syntax_tokens(left, m, nm) + gap + paint_token(right, TokenMuted, m))
+                else:
+                    out.append((" " * indent_n) + _style_syntax_tokens(trimmed, m, nm))
+            else:
+                out.append((" " * indent_n) + paint_token(trimmed, TokenMuted, m))
+            prev_trimmed = trimmed
+            continue
+
+        if not line.startswith(" "):
+            in_stanza = False
+            topic_col = 0
+            if ":" in line:
+                head, sub = line.split(":", 1)
+                title = head.strip()
+                subtitle = sub.strip()
+                section = title.lower()
+                if subtitle and w >= 2 + measure(title) + 4 + measure(subtitle):
+                    lead = paint_token(g.rule * 2, TokenRule, m)
+                    mid = paint_token(g.rule * (w - 2 - 1 - measure(title) - 2 - measure(subtitle)), TokenRule, m)
+                    out.append(lead + " " + paint_token(title, TokenTitle, m) + " " + mid + " " + paint_token(subtitle, TokenMuted, m))
+                else:
+                    out.append(format_rule(m, w, title))
+                    if subtitle:
+                        for wl in _hang("  ", "  ", subtitle, w):
+                            lead = len(wl) - len(wl.lstrip(" "))
+                            out.append((" " * lead) + paint_token(wl.lstrip(" "), TokenMuted, m))
+            else:
+                section = ""
+                if "--help " in line:
+                    pos = line.index("--help") + len("--help")
+                    cmd_part, prose_part = line[:pos], line[pos:]
+                    out.append(_paint_walk_tokens(cmd_part, m) + paint_token(prose_part, TokenMuted, m))
+                elif nm and line.startswith(nm + " "):
+                    out.append(_paint_walk_tokens(line, m))
+                else:
+                    out.append(_style_prose_tokens(line, m))
+            prev_trimmed = line.strip()
+            continue
+
+        topic_prefix = ("  %s help " % nm) if nm else ""
+        if topic_prefix and line.startswith(topic_prefix):
+            rest_after = line[len(topic_prefix):]
+            topic, _, after_topic = rest_after.partition(" ")
+            spaces_n = len(after_topic) - len(after_topic.lstrip(" "))
+            if topic and spaces_n >= 1:
+                spaces = " " + (" " * spaces_n)
+                rhs = after_topic.lstrip(" ")
+                col = len(topic_prefix) + len(topic) + len(spaces)
+                topic_col = col
+                styled_lead = "  " + paint_token(nm + " help ", TokenAccent, m) + _bold_fg_paint(topic, TokenAccent, m) + spaces
+                if measure(line) > w and col + 8 <= w:
+                    wrapped = _wrap_at_col(" " * col, rhs, col, w)
+                    for wi, wl in enumerate(wrapped):
+                        w_rhs = wl.lstrip(" ")
+                        if wi == 0:
+                            out.append(styled_lead + _style_topic_summary(w_rhs, m))
+                        else:
+                            out.append((" " * col) + _style_topic_summary(w_rhs, m))
+                else:
+                    out.append(styled_lead + _style_topic_summary(rhs, m))
+                prev_trimmed = line.strip()
+                continue
+
+        if topic_col > 0:
+            indent_n = len(line) - len(line.lstrip(" "))
+            if indent_n == topic_col and line.strip():
+                out.append((" " * indent_n) + _style_topic_summary(line.lstrip(" "), m))
+                prev_trimmed = line.strip()
+                continue
+            topic_col = 0
+
+        if nm and not in_stanza and (line.startswith("  " + nm + " ") or line.startswith("    " + nm + " ")):
+            indent_n = len(line) - len(line.lstrip(" "))
+            trimmed = line[indent_n:]
+            left, gap, right, ok = _split_col_gap(trimmed)
+            if ok:
+                col = indent_n + len(left) + len(gap)
+                styled_left = (" " * indent_n) + _paint_walk_tokens(left, m)
+                if measure(line) <= w:
+                    out.append(styled_left + gap + paint_token(right, TokenMuted, m))
+                elif col + 12 <= w:
+                    wrapped = _wrap_at_col(" " * col, right, col, w)
+                    for wi, wl in enumerate(wrapped):
+                        w_rhs = wl.lstrip(" ")
+                        if wi == 0:
+                            out.append(styled_left + gap + paint_token(w_rhs, TokenMuted, m))
+                        else:
+                            out.append((" " * col) + paint_token(w_rhs, TokenMuted, m))
+                else:
+                    out.append(styled_left)
+                    for wl in _hang((" " * indent_n) + "  ", (" " * indent_n) + "  ", right, w):
+                        lead = len(wl) - len(wl.lstrip(" "))
+                        out.append((" " * lead) + paint_token(wl.lstrip(" "), TokenMuted, m))
+                prev_trimmed = trimmed
+                continue
+
+        if section == "global" and line.startswith("  ") and len(line) > 2 and line[2] != " ":
+            left, gap, right, ok = _split_col_gap(line[2:])
+            if ok:
+                head_token = left.split(" ", 1)[0]
+                if head_token.startswith(("-", "$")):
+                    styled_head = _bold_fg_paint(head_token, TokenInfo, m) + left[len(head_token):]
+                else:
+                    styled_head = _bold_fg_paint(head_token, TokenAccent, m) + left[len(head_token):]
+                out.append("  " + styled_head + gap + _style_prose_tokens(right, m))
+            else:
+                out.append("  " + _bold_fg_paint(line[2:], TokenInfo, m))
+            prev_trimmed = line.strip()
+            continue
+
+        if section == "exit codes" and line.startswith("  ") and len(line) > 2 and line[2].isdigit():
+            code_str, _, after = line[2:].partition(" ")
+            spaces_n = len(after) - len(after.lstrip(" "))
+            desc = after.lstrip(" ")
+            out.append("  " + _paint_exit_code(code_str, m, True) + (" " * (1 + spaces_n)) + _style_prose_tokens(desc, m))
+            prev_trimmed = line.strip()
+            continue
+
+        if len(line) > 2 and line.startswith("  ") and line[2].isalpha() and line[2].islower():
+            in_stanza = True
+            if len(line) > 20 and line[19] == " " and line[20] not in (" ", "[", "<", "-", "("):
+                head, desc = line[:20], line[20:]
+                out.append(_style_stanza_head(head, m, True) + _style_prose_tokens(desc, m))
+            else:
+                out.append(_style_stanza_head(line, m, True))
+            prev_trimmed = line.strip()
+            continue
+
+        indent_n = len(line) - len(line.lstrip(" "))
+        trimmed = line[indent_n:]
+        if in_stanza and trimmed.startswith("["):
+            out.append(_style_stanza_head(line, m, False))
+            prev_trimmed = trimmed
+            continue
+
+        if starts_command(trimmed, openings) or (nm and trimmed.startswith(nm + " ") and prev_trimmed.endswith(":")):
+            out.append((" " * indent_n) + _paint_walk_tokens(trimmed, m))
+            prev_trimmed = trimmed
+            continue
+
+        out.append((" " * indent_n) + _style_prose_tokens(trimmed, m))
+        prev_trimmed = trimmed
+
+    return out
+
+
 class _Stream:
     def __init__(self, raw, no_colour, env=None, plain=False, force_color=False,
                  ascii_mode=False, accessible=False, accessible_env=None, tier=None):
@@ -938,7 +2159,7 @@ class _Stream:
             self.tty = raw.isatty()
         except (AttributeError, ValueError, OSError):
             self.tty = False
-        self.encoding = getattr(raw, "encoding", None) or "ascii"
+        self.encoding = getattr(raw, "encoding", None) or ("utf-8" if utf8_locale(self.env) else "ascii")
         try:
             "".join(GLYPH.values()).encode(self.encoding)
             enc_utf8 = True
@@ -979,19 +2200,15 @@ class _Stream:
         self.glyphs = self.tty and enc_utf8 and not self.ascii
 
     def width(self):
-        """On a terminal, `COLUMNS` from the command's environment where it is a whole number
-        above 0, else the terminal's own size, else 80, and never under 40; off one, 80, whatever
-        `COLUMNS` holds (row sc3-table R1)."""
-        if not self.tty:
-            return FALLBACK_WIDTH
-        given = str(self.env.get("COLUMNS") or "")
-        cols = int(given) if re.fullmatch("[0-9]+", given) else 0
-        if cols <= 0:
+        """Width ladder: explicit integer `COLUMNS >= 40` overrides even when not a TTY,
+        else terminal size on TTY, else 80."""
+        tty_cols = None
+        if self.tty:
             try:
-                cols = os.get_terminal_size(self.raw.fileno()).columns
+                tty_cols = os.get_terminal_size(self.raw.fileno()).columns
             except (AttributeError, ValueError, OSError):
-                cols = 0
-        return max(cols if cols > 0 else FALLBACK_WIDTH, LEAST_WIDTH)
+                tty_cols = None
+        return resolve_width(self.env.get("COLUMNS", ""), tty_cols)
 
     def paint(self, text, sgr):
         if not self.colour or not sgr or not text:
@@ -1002,13 +2219,11 @@ class _Stream:
         return paint_token(text, token, self.mode)
 
     def mark(self, status):
-        if not self.tty:
-            shown = WORD[status]
-        elif self.glyphs:
-            shown = GLYPH[status]
-        else:
-            shown = ASCII_GLYPH.get(status, WORD[status])
-        return shown, self.paint(shown, MARK_SGR[status])
+        g = glyphs_for(self.mode)
+        shown = g.mark(status)
+        sgr = state_color_escape(status, self.mode)
+        painted = (sgr + shown + RESET) if (self.colour and sgr) else shown
+        return shown, painted
 
     def encode(self, text):
         """The text as this stream's bytes, a character it cannot encode replaced."""
@@ -1080,8 +2295,9 @@ def _ordered(line):
 
 
 def unreadable(path, err=None):  # the one line written with no catalogue to write it from
-    _Stream(sys.stderr if err is None else err, True).write(
-        "FAIL  cannot read %s; reinstall the plugin to mend it" % path)
+    stream = _Stream(sys.stderr if err is None else err, True)
+    shown, _ = stream.mark("fail")
+    stream.write("%s  cannot read %s; reinstall the plugin to mend it" % (shown, path))
     return 2
 
 
@@ -1323,7 +2539,7 @@ class Term:
                 bare=False, err=False, command_openings=None):
         """Render a quiet-by-default Reading screen (grade light, counts, findings, fixes)."""
         stream = self._stream(err)
-        width = stream.width() if stream.tty else FALLBACK_WIDTH
+        width = stream.width()
         lines = format_reading(
             header=header,
             grade=grade,
@@ -1440,7 +2656,61 @@ class Term:
         self.out.write(text)
 
     def json(self, obj):
-        self.out.write(json.dumps(_cleaned(obj), ensure_ascii=True, sort_keys=False))
+        self.out.write(json.dumps(_cleaned(obj), ensure_ascii=False, sort_keys=False))
+
+    def welcome(self, name="", version="", state="waiting", summary="", targets=(),
+                target_suffix="", commands=(), footers=None, err=True):
+        """Render a compact local-state welcome screen (defaults to stderr for exit 2)."""
+        stream = self._stream(err)
+        lines = format_welcome(
+            name=name,
+            version=version,
+            state=state,
+            summary=summary,
+            targets=targets,
+            target_suffix=target_suffix,
+            commands=commands,
+            footers=footers,
+            mode=stream.mode,
+            width=stream.width(),
+        )
+        for ln in lines:
+            stream.write(_ordered(ln))
+
+    def help_index(self, name="", tagline="", version="", start_title="start here:",
+                   start_walk=(), groups_title="groups:", groups=(),
+                   command_usage=None, pointers=(), err=False):
+        """Render a scannable Level-1 help index on stdout."""
+        stream = self._stream(err)
+        lines = format_help_index(
+            name=name,
+            tagline=tagline,
+            version=version,
+            start_title=start_title,
+            start_walk=start_walk,
+            groups_title=groups_title,
+            groups=groups,
+            command_usage=command_usage,
+            pointers=pointers,
+            mode=stream.mode,
+            width=stream.width(),
+        )
+        for ln in lines:
+            stream.write(_ordered(ln))
+
+    def help_page(self, text, version="", tool_name="", err=False, command_openings=None):
+        """Render a Level-2/3 help page on stdout."""
+        stream = self._stream(err)
+        lines = format_help_page(
+            text=text,
+            version=version,
+            tool_name=tool_name,
+            mode=stream.mode,
+            width=stream.width(),
+            command_openings=command_openings,
+        )
+        for ln in lines:
+            stream.write(_ordered(ln))
 
     def flush(self):
         for stream in (self.out, self.err):

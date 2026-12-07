@@ -14,6 +14,7 @@ import uuid
 
 from .band import state_dir
 from .session_loop import _search_path, resolve_session_host
+from .term_io import refuse, term_from_args
 from .yaml_lite import HOST_CONFIG_CHOICES, load_merged_preferences
 
 __all__ = [
@@ -394,7 +395,17 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
     return cmd_argv, child_env, env_overrides
 
 
-def _emit_refusal(message, remedy=None, as_json=False, out=None, err=None):
+def _emit_refusal(message, remedy=None, as_json=False, out=None, err=None, term_obj=None):
+    if term_obj is not None:
+        refuse(term_obj, "exec", message, fix=remedy or "")
+        if as_json:
+            term_obj.json({
+                "schema": EXEC_SCHEMA,
+                "ok": False,
+                "error": message,
+                "remedy": remedy,
+            })
+        return 2
     if err is not None:
         err.write("exec: %s\n" % message)
         if remedy:
@@ -486,8 +497,11 @@ def _install_signal_handlers(proc_ref, sig_state):
 def cmd_exec(args, out, err):
     env = getattr(args, "_env", None)
     env = os.environ if env is None else env
+    t = term_from_args(args, out=out, err=err, env=env)
     as_json = bool(getattr(args, "json", False))
     dry_run = bool(getattr(args, "dry_run", False))
+    if getattr(args, "plain", False) and as_json:
+        return refuse(t, "exec", "--json and --plain name two surfaces: give one")
 
     words = list(getattr(args, "prompt_words", None) or [])
     if words and words[0] == "--":
@@ -495,11 +509,12 @@ def cmd_exec(args, out, err):
     prompt = " ".join(words).strip() if len(words) > 1 else (words[0].strip() if words else "")
     if not prompt:
         return _emit_refusal(
-            "missing prompt; pass -- <prompt>, for example:",
+            "missing prompt; pass -- <prompt>",
             remedy='agentik harness exec -- "summarize the diff"',
             as_json=as_json,
             out=out,
             err=err,
+            term_obj=t,
         )
 
     cwd_arg = getattr(args, "cwd", None)
@@ -511,6 +526,7 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
     else:
         try:
@@ -521,12 +537,13 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
 
     try:
         lane, lane_source = resolve_lane(getattr(args, "lane", None), env=env)
     except ValueError as exc:
-        return _emit_refusal(str(exc), as_json=as_json, out=out, err=err)
+        return _emit_refusal(str(exc), as_json=as_json, out=out, err=err, term_obj=t)
 
     budget_usd = getattr(args, "budget_usd", None)
     if budget_usd is not None:
@@ -536,6 +553,7 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
 
     profile = getattr(args, "profile", None)
@@ -545,6 +563,7 @@ def cmd_exec(args, out, err):
             as_json=as_json,
             out=out,
             err=err,
+            term_obj=t,
         )
 
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
@@ -557,7 +576,7 @@ def cmd_exec(args, out, err):
                 env=env,
             )
         except ValueError as exc:
-            return _emit_refusal(str(exc), as_json=as_json, out=out, err=err)
+            return _emit_refusal(str(exc), as_json=as_json, out=out, err=err, term_obj=t)
         if host not in ("claude", "agy"):
             return _emit_refusal(
                 "subscription lane supports claude or agy (resolved host: %s)" % host,
@@ -565,6 +584,7 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
     elif lane == "local":
         if explicit_host and explicit_host not in ("auto", "claude"):
@@ -573,6 +593,7 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
         host = "claude"
         host_source = "lane"
@@ -583,6 +604,7 @@ def cmd_exec(args, out, err):
                 as_json=as_json,
                 out=out,
                 err=err,
+                term_obj=t,
             )
         host = "api"
         host_source = "lane"
@@ -634,17 +656,17 @@ def cmd_exec(args, out, err):
             "env_overrides": env_overrides,
         }
         if as_json:
-            out.write(json.dumps(plan) + "\n")
+            t.json(plan)
         else:
-            out.write("host: %s (%s)\n" % (host, host_source))
-            out.write("lane: %s (%s)\n" % (lane, lane_source))
-            out.write("label: %s\n" % label)
-            out.write("cwd: %s\n" % cwd)
+            t.out.write("host: %s (%s)" % (host, host_source))
+            t.out.write("lane: %s (%s)" % (lane, lane_source))
+            t.out.write("label: %s" % label)
+            t.out.write("cwd: %s" % cwd)
             if repo:
-                out.write("repo: %s\n" % repo)
+                t.out.write("repo: %s" % repo)
             if parent_sid:
-                out.write("parent_sid: %s\n" % parent_sid)
-            out.write("command: %s\n" % " ".join(shlex.quote(a) for a in cmd_argv))
+                t.out.write("parent_sid: %s" % parent_sid)
+            t.out.write("command: %s" % " ".join(shlex.quote(a) for a in cmd_argv))
         return 0
 
     run_id = _new_run_id()
@@ -701,19 +723,19 @@ def cmd_exec(args, out, err):
                 logf.write(("exec: %s\n" % msg).encode("utf-8"))
                 exit_code = 127
                 if not as_json:
-                    err.write("exec: %s\n" % msg)
+                    refuse(t, "exec", msg, state="failed")
             except PermissionError:
                 msg = "permission denied: %s" % cmd_argv[0]
                 logf.write(("exec: %s\n" % msg).encode("utf-8"))
                 exit_code = 126
                 if not as_json:
-                    err.write("exec: %s\n" % msg)
+                    refuse(t, "exec", msg, state="failed")
             except OSError as exc:
                 msg = "cannot start %s: %s" % (cmd_argv[0], exc)
                 logf.write(("exec: %s\n" % msg).encode("utf-8"))
                 exit_code = 127
                 if not as_json:
-                    err.write("exec: %s\n" % msg)
+                    refuse(t, "exec", msg, state="failed")
             else:
                 proc_ref[0] = proc
                 record["pid"] = proc.pid
@@ -775,10 +797,10 @@ def cmd_exec(args, out, err):
             envelope["refusals"] = refusals
         if api_doc is not None:
             envelope["fanout"] = api_doc
-        out.write(json.dumps(envelope) + "\n")
+        t.json(envelope)
     elif lane == "api":
         rendered = _format_api_human(api_doc, stdout_text, refusals)
         if rendered:
-            out.write(rendered)
+            t.out.put(rendered)
 
     return exit_code

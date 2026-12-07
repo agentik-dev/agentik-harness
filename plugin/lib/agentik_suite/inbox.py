@@ -769,7 +769,7 @@ def _list(cmd, cov, cos, unanswered, count, complete, now):
         mid = "inbox.title.none" if complete else "inbox.title.partial.none"
     t.line(mid, n=count, checkouts=where, covers=covers)
     t.table([("note", [t.text("inbox.kind.unread"), text], None) for text in unanswered], indent=0)
-    ellipsis = "…" if t.out.glyphs else "..."
+    ellipsis = term.glyphs_for(t.out.mode).ellipsis
     for co in cos:
         t.blank()
         mark, text = _head(t, co)

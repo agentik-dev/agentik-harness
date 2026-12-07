@@ -9,12 +9,18 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX hosts run without the meter lock
     fcntl = None
 
+from agentik_term import term
+
+from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, is_ignored_workspace_path, load_merged_preferences
 
 __all__ = [
@@ -368,13 +374,17 @@ _AUGGIE_CONTAINERS = (
     "usage", "credits", "quota", "billing", "allowance", "balance", "subscription",
     "data", "account", "plan",
 )
-_AUGGIE_USED_KEYS = ("credits_used", "creditsUsed", "usedCredits", "consumed", "used")
+_AUGGIE_USED_KEYS = (
+    "credits_used", "creditsUsed", "usedCredits", "used_credits", "consumed", "used",
+)
 _AUGGIE_CEILING_KEYS = (
-    "credits_limit", "creditsLimit", "totalCredits", "includedCredits",
+    "credits_limit", "creditsLimit", "credit_limit", "totalCredits", "total_credits",
+    "creditsTotal", "includedCredits", "included_credits",
     "allowance", "limit", "ceiling", "quota",
 )
 _AUGGIE_REMAINING_KEYS = (
-    "credits_remaining", "creditsRemaining", "remainingCredits", "remaining", "balance",
+    "credits_remaining", "creditsRemaining", "remainingCredits", "remaining_credits",
+    "remaining", "balance",
 )
 _AUGGIE_RATIO_KEYS = (
     "used_ratio", "usedRatio", "used_percent", "usedPercent",
@@ -587,73 +597,268 @@ def normalize_auggie_usage(raw):
     }
 
 
+def _has_portal_url(obj, depth=0):
+    if depth >= 5 or not isinstance(obj, dict):
+        return False
+    for k, v in obj.items():
+        if str(k) in ("portalUrl", "portal_url") and v:
+            return True
+        if isinstance(v, dict) and _has_portal_url(v, depth + 1):
+            return True
+    return False
+
+
+def _discover_auggie_help(help_text):
+    """Extract scrubbed alphanumeric subcommands and --flags from `auggie --help` output."""
+    subcommands = []
+    flags = []
+    seen_cmd = set()
+    seen_flag = set()
+    for m in re.finditer(r"(?<![A-Za-z0-9_-])--([a-z0-9][a-z0-9-]{0,30})\b", help_text or ""):
+        flag = "--" + m.group(1)
+        if flag not in seen_flag:
+            seen_flag.add(flag)
+            flags.append(flag)
+    for line in (help_text or "").splitlines():
+        m = re.match(r"^\s{1,8}([a-z][a-z0-9_-]{1,24})\b", line)
+        if m:
+            word = m.group(1)
+            if word not in seen_cmd and word not in ("usage", "options", "commands", "flags", "examples"):
+                seen_cmd.add(word)
+                subcommands.append(word)
+            elif word == "usage" and not line.lstrip().startswith("usage:") and word not in seen_cmd:
+                seen_cmd.add(word)
+                subcommands.append(word)
+    return subcommands[:30], flags[:40]
+
+
+def _run_auggie_json_cmd(label, argv, env):
+    exit_code = None
+    key_shape = None
+    parsed = False
+    error_kind = None
+    norm = None
+    try:
+        proc = subprocess.run(
+            argv,
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=4,
+        )
+        exit_code = proc.returncode
+        out = (proc.stdout or "").strip()
+        doc = None
+        if out:
+            try:
+                loaded = json.loads(out)
+                if isinstance(loaded, dict):
+                    doc = loaded
+                    key_shape = _key_shape(doc)
+                    if _has_portal_url(doc):
+                        key_shape["has_portal_url"] = True
+            except ValueError:
+                doc = None
+        if exit_code != 0:
+            error_kind = "nonzero_exit"
+        elif doc is not None:
+            norm = normalize_auggie_usage(doc)
+            if norm and norm.get("used_ratio") is not None:
+                parsed = True
+            else:
+                norm = None
+                error_kind = "unrecognized_schema"
+        else:
+            error_kind = "empty_output" if not out else "invalid_json"
+    except subprocess.TimeoutExpired:
+        error_kind = "timeout"
+    except OSError:
+        error_kind = "not_executable"
+
+    attempt = {
+        "cmd": label,
+        "exit_code": exit_code,
+        "format": "json",
+        "parsed": parsed,
+        "key_shape": key_shape,
+        "error_kind": error_kind,
+    }
+    return norm if parsed else None, attempt
+
+
 def _probe_auggie_cli(auggie_bin, env):
-    """Run ordered CLI probes with 4s timeout; return `(norm, source, attempts)`."""
-    probes = (
-        ("auggie account status --json", [auggie_bin, "account", "status", "--json"], "json"),
-        ("auggie usage --json", [auggie_bin, "usage", "--json"], "json"),
-        ("auggie account status", [auggie_bin, "account", "status"], "text"),
+    """Discover Auggie CLI capabilities via `--help` (2s), probing `--json` only if advertised."""
+    attempts = []
+    help_text = ""
+    help_exit = None
+    help_err = None
+    subcommands = []
+    flags = []
+    try:
+        proc = subprocess.run(
+            [auggie_bin, "--help"],
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        help_exit = proc.returncode
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        subcommands, flags = _discover_auggie_help(help_text)
+        if help_exit != 0:
+            help_err = "nonzero_exit"
+    except subprocess.TimeoutExpired:
+        help_err = "timeout"
+    except OSError:
+        help_err = "not_executable"
+
+    attempts.append({
+        "cmd": "auggie --help",
+        "exit_code": help_exit,
+        "format": "text",
+        "parsed": False,
+        "key_shape": {"subcommands": subcommands, "flags": flags} if (subcommands or flags) else None,
+        "error_kind": help_err,
+    })
+
+    if help_err is not None or "--json" not in flags:
+        return None, None, attempts
+
+    probes = []
+    if re.search(r"\baccount\b", help_text):
+        probes.append(("auggie account status --json", [auggie_bin, "account", "status", "--json"]))
+    if re.search(r"\busage\b", help_text) and "usage" in subcommands:
+        probes.append(("auggie usage --json", [auggie_bin, "usage", "--json"]))
+
+    for label, argv in probes:
+        norm, attempt = _run_auggie_json_cmd(label, argv, env)
+        attempts.append(attempt)
+        if norm is not None:
+            return norm, "live", attempts
+    return None, None, attempts
+
+
+def _augment_home(env):
+    home = env.get("HOME") or os.path.expanduser("~")
+    return env.get("AUGMENT_HOME") or os.path.join(os.path.abspath(home), ".augment")
+
+
+def _load_auggie_session_auth(env):
+    """Read `(tenantURL, accessToken)` from `$AUGMENT_SESSION_AUTH` or `$AUGMENT_HOME/session.json`."""
+    raw_auth = str(env.get("AUGMENT_SESSION_AUTH") or "").strip()
+    doc = None
+    if raw_auth:
+        if raw_auth.startswith("{"):
+            try:
+                loaded = json.loads(raw_auth)
+                if isinstance(loaded, dict):
+                    doc = loaded
+            except ValueError:
+                doc = None
+        elif os.path.isfile(raw_auth):
+            try:
+                with open(raw_auth, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    doc = loaded
+            except (OSError, ValueError):
+                doc = None
+    if doc is None:
+        spath = os.path.join(_augment_home(env), "session.json")
+        if os.path.isfile(spath):
+            try:
+                with open(spath, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    doc = loaded
+            except (OSError, ValueError):
+                doc = None
+    if not isinstance(doc, dict):
+        return None, None
+    tenant = doc.get("tenantURL") or doc.get("tenantUrl") or doc.get("tenant_url")
+    token = doc.get("accessToken") or doc.get("access_token")
+    if isinstance(tenant, str) and tenant.strip() and isinstance(token, str) and token.strip():
+        return tenant.strip().rstrip("/"), token.strip()
+    return None, None
+
+
+def _is_allowed_auggie_url(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and bool(parsed.netloc):
+        return True
+    if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost"):
+        return True
+    return False
+
+
+def _probe_auggie_https(tenant_url, access_token):
+    """Probe read-only Auggie HTTPS endpoints in-process without logging URLs, hosts, or tokens."""
+    if not tenant_url or not access_token or not _is_allowed_auggie_url(tenant_url):
+        return None, None, []
+    endpoints = (
+        ("https:POST /get-credit-info", "POST", tenant_url + "/get-credit-info", b"{}"),
+        ("https:POST /get-credits", "POST", tenant_url + "/get-credits", b"{}"),
+        ("https:POST /get-subscription-info", "POST", tenant_url + "/get-subscription-info", b"{}"),
+        ("https:POST /get-models", "POST", tenant_url + "/get-models", b"{}"),
+        ("https:GET /api/subscription", "GET", "https://app.augmentcode.com/api/subscription", None),
     )
     attempts = []
-    for label, argv, fmt in probes:
-        exit_code = None
+    headers = {
+        "Authorization": "Bearer %s" % access_token,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    for label, method, url, body in endpoints:
+        status_code = None
         key_shape = None
         parsed = False
         error_kind = None
         norm = None
+        raw_body = ""
         try:
-            proc = subprocess.run(
-                argv,
-                env=dict(env),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=4,
-            )
-            exit_code = proc.returncode
-            out = (proc.stdout or "").strip()
-            if fmt == "json":
-                doc = None
-                if out:
-                    try:
-                        loaded = json.loads(out)
-                        if isinstance(loaded, dict):
-                            doc = loaded
-                            key_shape = _key_shape(doc)
-                    except ValueError:
-                        doc = None
-                if exit_code != 0:
-                    error_kind = "nonzero_exit"
-                elif doc is not None:
-                    norm = normalize_auggie_usage(doc)
-                    if norm and norm.get("used_ratio") is not None:
-                        parsed = True
-                    else:
-                        norm = None
-                        error_kind = "unrecognized_schema"
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                status_code = getattr(resp, "status", None) or resp.getcode()
+                raw_bytes = resp.read(262144)
+                raw_body = raw_bytes.decode("utf-8", "replace").strip()
+        except urllib.error.HTTPError as exc:
+            status_code = exc.code
+            error_kind = "http_%d" % exc.code
+        except urllib.error.URLError:
+            error_kind = "network_error"
+        except (OSError, TimeoutError, ValueError):
+            error_kind = "request_error"
+
+        if status_code == 200:
+            doc = None
+            if raw_body:
+                try:
+                    loaded = json.loads(raw_body)
+                    if isinstance(loaded, dict):
+                        doc = loaded
+                        key_shape = _key_shape(doc)
+                        if _has_portal_url(doc):
+                            key_shape["has_portal_url"] = True
+                except ValueError:
+                    doc = None
+            if doc is not None:
+                norm = normalize_auggie_usage(doc)
+                if norm and norm.get("used_ratio") is not None:
+                    parsed = True
                 else:
-                    error_kind = "empty_output" if not out else "invalid_json"
+                    norm = None
+                    error_kind = "unrecognized_schema"
             else:
-                if exit_code != 0:
-                    error_kind = "nonzero_exit"
-                elif out:
-                    norm = normalize_auggie_usage(out)
-                    if norm and norm.get("used_ratio") is not None:
-                        parsed = True
-                    else:
-                        norm = None
-                        error_kind = "unrecognized_text"
-                else:
-                    error_kind = "empty_output"
-        except subprocess.TimeoutExpired:
-            error_kind = "timeout"
-        except OSError:
-            error_kind = "not_executable"
+                error_kind = "empty_output" if not raw_body else "invalid_json"
+        elif status_code is not None and error_kind is None:
+            error_kind = "http_%d" % status_code
 
         attempts.append({
             "cmd": label,
-            "exit_code": exit_code,
-            "format": fmt,
+            "exit_code": status_code,
+            "format": "json",
             "parsed": parsed,
             "key_shape": key_shape,
             "error_kind": error_kind,
@@ -663,32 +868,50 @@ def _probe_auggie_cli(auggie_bin, env):
     return None, None, attempts
 
 
-def _probe_auggie_local_files(env):
-    """Read only numeric credit/quota keys from `$AUGMENT_HOME` or `~/.augment` JSON files."""
-    home = env.get("HOME") or os.path.expanduser("~")
-    aug_home = env.get("AUGMENT_HOME") or os.path.join(os.path.abspath(home), ".augment")
+def _probe_auggie_local_files(env, try_parse=True):
+    """Inspect `$AUGMENT_HOME` `.json` files: record scrubbed filenames + `key_shape` only."""
+    aug_home = _augment_home(env)
     attempts = []
-    for fname in ("usage.json", "account.json"):
+    if not os.path.isdir(aug_home):
+        return None, None, attempts
+    try:
+        entries = sorted(fn for fn in os.listdir(aug_home) if fn.endswith(".json"))
+    except OSError:
+        return None, None, attempts
+
+    priority = [fn for fn in ("usage.json", "account.json") if fn in entries]
+    ordered = priority + [fn for fn in entries if fn not in priority]
+    found_norm = None
+    found_src = None
+    for fname in ordered[:20]:
         fpath = os.path.join(aug_home, fname)
-        if not os.path.isfile(fpath):
+        if not os.path.isfile(fpath) or os.path.islink(fpath):
             continue
         key_shape = None
         parsed = False
         error_kind = None
         norm = None
         try:
-            with open(fpath, encoding="utf-8") as fh:
-                loaded = json.load(fh)
-            if isinstance(loaded, dict):
-                key_shape = _key_shape(loaded)
-                norm = normalize_auggie_usage(loaded)
-                if norm and norm.get("used_ratio") is not None:
-                    parsed = True
-                else:
-                    norm = None
-                    error_kind = "unrecognized_schema"
+            if os.path.getsize(fpath) > 1048576:
+                error_kind = "too_large"
             else:
-                error_kind = "invalid_json"
+                with open(fpath, encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                if isinstance(loaded, dict):
+                    key_shape = _key_shape(loaded)
+                    if _has_portal_url(loaded):
+                        key_shape["has_portal_url"] = True
+                    if try_parse and found_norm is None and fname not in ("session.json", "settings.json"):
+                        norm = normalize_auggie_usage(loaded)
+                        if norm and norm.get("used_ratio") is not None:
+                            parsed = True
+                            found_norm = norm
+                            found_src = "local"
+                        else:
+                            norm = None
+                            error_kind = "unrecognized_schema"
+                else:
+                    error_kind = "invalid_json"
         except ValueError:
             error_kind = "invalid_json"
         except OSError:
@@ -701,9 +924,7 @@ def _probe_auggie_local_files(env):
             "key_shape": key_shape,
             "error_kind": error_kind,
         })
-        if parsed and norm is not None:
-            return norm, "local", attempts
-    return None, None, attempts
+    return found_norm, found_src, attempts
 
 
 def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
@@ -738,12 +959,20 @@ def read_auggie_usage(refresh=False, ttl_seconds=180, env=None, now=None):
     if auggie_bin:
         norm, source, attempts = _probe_auggie_cli(auggie_bin, env)
     if norm is None:
-        lnorm, lsrc, lattempts = _probe_auggie_local_files(env)
-        attempts.extend(lattempts)
-        if lnorm is not None:
-            norm, source = lnorm, lsrc
+        tenant_url, access_token = _load_auggie_session_auth(env)
+        if tenant_url and access_token:
+            hnorm, hsrc, hattempts = _probe_auggie_https(tenant_url, access_token)
+            attempts.extend(hattempts)
+            if hnorm is not None:
+                norm, source = hnorm, hsrc
+    lnorm, lsrc, lattempts = _probe_auggie_local_files(env, try_parse=(norm is None))
+    attempts.extend(lattempts)
+    if norm is None and lnorm is not None:
+        norm, source = lnorm, lsrc
 
-    available = bool(auggie_bin or any(a["cmd"].startswith("local:") for a in attempts))
+    available = bool(auggie_bin or any(
+        a["cmd"].startswith(("local:", "https:")) for a in attempts
+    ))
     parsed = bool(norm is not None and norm.get("used_ratio") is not None)
     if source is None:
         source = "unavailable"
@@ -1231,16 +1460,19 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     )
     active_model = model or (meter or {}).get("model") or env.get("ANTIGRAVITY_MODEL")
     band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
-    if active_host == "auggie" and auggie_usage.get("used_ratio") is not None:
-        aug_cls = classify_auggie_band(auggie_usage["used_ratio"], prefs=prefs)
-        band_info.update({
-            "band": aug_cls["band"],
-            "bucket": "auggie",
-            "source_available": True,
-            "max_workers": aug_cls["max_workers"],
-            "routine_only": aug_cls["routine_only"],
-            "action": aug_cls["action"],
-        })
+    if active_host == "auggie":
+        if auggie_usage.get("used_ratio") is not None:
+            aug_cls = classify_auggie_band(auggie_usage["used_ratio"], prefs=prefs)
+            band_info.update({
+                "band": aug_cls["band"],
+                "bucket": "auggie",
+                "source_available": True,
+                "max_workers": aug_cls["max_workers"],
+                "routine_only": aug_cls["routine_only"],
+                "action": aug_cls["action"],
+            })
+        else:
+            band_info["bucket"] = "auggie"
     if transcript_path or (conversation_id and meter is None):
         meter, _ = update_meter(
             conversation_id=conversation_id,
@@ -1351,18 +1583,50 @@ def format_band_markdown(snap):
 
 
 def cmd_band(args, out, err):
-    _ = err
+    env = getattr(args, "_env", None)
+    t = term_from_args(args, out=out, err=err, env=env)
+    if getattr(args, "plain", False) and getattr(args, "json", False):
+        return refuse(t, "band", "--json and --plain name two surfaces: give one")
     snap = collect_band_snapshot(
         cwd=args.repo,
         refresh=args.refresh,
         model=getattr(args, "model", None),
         host=getattr(args, "host", None),
-        env=getattr(args, "_env", None),
+        env=env,
     )
     if args.json:
-        out.write(json.dumps(snap, indent=2) + "\n")
-    else:
-        out.write(format_band_markdown(snap) + "\n")
-        if snap["band"]["action"] != "continue":
-            out.write("pacing: %s\n" % snap["band"]["action"])
+        t.json(snap)
+        return 0
+    b = snap["band"]
+    c = snap["context"]
+    aug = snap.get("auggie_usage") or {}
+    grade_map = {"steady": "healthy", "paced": "degraded", "conserve": "degraded", "reserve": "unhealthy"}
+    grade = grade_map.get(b["band"], "unknown")
+    ctx_k = int(round(c.get("estimated_tokens", 0) / 1000.0))
+    ceil_k = int(round(c.get("ceiling_tokens", 350000) / 1000.0))
+    pct = int(round(c.get("ratio", 0.0) * 100))
+    rows = [
+        {"state": "ok" if b["band"] == "steady" else ("fail" if b["band"] == "reserve" else "warn"),
+         "label": "band",
+         "finding": "%s (%s)" % (b["band"], b.get("bucket") or "auto")},
+        {"state": "ok" if c.get("mark") == "OK" else ("fail" if c.get("mark") == "RESPAWN" else "warn"),
+         "label": "context",
+         "finding": "%dk/%dk (%d%% %s)" % (ctx_k, ceil_k, pct, c.get("mark", "OK"))},
+        {"state": "ok", "label": "gate", "finding": "%d open" % snap.get("open_gates", 0)},
+        {"state": "ok", "label": "decisions", "finding": "%d open" % snap.get("open_questions", 0)},
+    ]
+    if snap.get("host") == "auggie" or aug.get("available"):
+        if aug.get("used_ratio") is not None:
+            rows.append({"state": "ok", "label": "auggie", "finding": "%d%%" % int(round(aug["used_ratio"] * 100))})
+        else:
+            rows.append({"state": "unknown", "label": "auggie", "finding": "usage unread"})
+    if b.get("action") and b["action"] != "continue":
+        rows.append({"state": "warn", "label": "pacing", "finding": b["action"]})
+    t.reading(
+        header="agentik harness band",
+        grade=grade,
+        say=format_band_markdown(snap),
+        rows=rows,
+        all_rows=True,
+    )
     return 0

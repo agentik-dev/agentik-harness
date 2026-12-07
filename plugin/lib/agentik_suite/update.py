@@ -485,19 +485,32 @@ class Update:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             term.append(path, json.dumps(entry) + "\n")
         except OSError as e:
-            self.t.error("err.update.journal", path=plan.shown(path, self.home), why=e.strerror or str(e))
+            self.t.refusal_card(
+                label="journal",
+                state="warn",
+                why=self.t.text("err.update.journal", path=plan.shown(path, self.home),
+                                why=e.strerror or str(e)),
+                err=True,
+            )
             return wrote
         return wrote + [path]
 
     # ---- the verb ---------------------------------------------------------------------------
 
-    def held(self, what, unread=False):
+    def held(self, what, steps=None, unread=False):
+        _ = steps
         if self.o["json"]:
             self.json(False, [], held=what)
         else:
-            self.t.error("err.update.held", what=what)
             again = self.cmd.say("update", *(self.nouns + (["--dry-run"] if self.o["dry_run"] else [])))
-            self.t.hint("hint.update.held", command=again)  # the cause above is its reason (up4 R4)
+            self.t.refusal_card(
+                label="update",
+                state="refused",
+                why=self.t.text("err.update.held", what=what),
+                fix=again,
+                next_command=True,
+                err=True,
+            )
         return 2
 
     def main(self):
@@ -508,7 +521,7 @@ class Update:
         told = asked(self.cmd)
         what, unread = holding(self.cmd, told)
         if what:
-            return self.held(what, unread)
+            return self.held(what, unread=unread)
         # R5: no answer holds nothing; the line names only a tool public.json lists (build 2 fork 2),
         # on stderr under --json as on the text screen, and off under -q (review 1 L2)
         listed = tools.public(self.cmd.lib)["tools"]
@@ -573,14 +586,23 @@ class Update:
             raise self.cmd.Usage("declined", "err.update.declined", self.cmd.say("update"), **self.slots)
 
     def execute(self, row, ran, wrote):
-        """One command, as setup runs one; its result."""
-        if not self.t.quiet:
-            self.t.line("setup.running", err=True, command=row["command"])
-            self.t.flush()
+        """One command, as setup runs one; its result (with `LiveRegion` progress)."""
+        live = None
+        region = None
+        if not self.t.quiet and not self.o["json"]:
+            if apply.drawn(self.cmd):
+                live = apply.Live(self.cmd, row)
+            else:
+                region = term.LiveRegion(stream=self.t.err, mode=self.t.err.mode)
+                region.update("update", state="active", detail=row["command"])
         before = apply.look(self.home, self.config, env=self.env)
         self.current = row  # what an interrupt stopped (up4 R5)
-        result = apply.execute(row["command"], self.env)
-        self.current = None
+        try:
+            result = apply.execute(row["command"], self.env, live=live)
+        finally:
+            self.current = None
+            if region is not None:
+                region.close()
         after = apply.look(self.home, self.config, env=self.env)
         wrote.extend(p for p in sorted(after) if after[p] != before.get(p) and p not in wrote)
         ran.append({"n": row["n"], "command": row["command"], "exit": result["exit"]})
@@ -617,10 +639,17 @@ class Update:
             if not clean:
                 continue
             pull_cmd = "git -C %s pull --ff-only" % shlex.quote(repo_path)
-            if not self.t.quiet:
-                self.t.line("setup.running", err=True, command=pull_cmd)
-                self.t.flush()
-            rc, why = checkouts.pull_ff_only(repo_path, self.env, timeout=30)
+            region = None
+            if not self.t.quiet and not self.o["json"]:
+                region = term.LiveRegion(
+                    stream=self.t.err, mode=self.t.err.mode, cursor=True, install_signals=True
+                )
+                region.update("source", state="active", detail=pull_cmd)
+            try:
+                rc, why = checkouts.pull_ff_only(repo_path, self.env, timeout=30)
+            finally:
+                if region is not None:
+                    region.clear() if apply.drawn(self.cmd) else region.close()
             ran.append({"n": 4, "command": pull_cmd, "exit": rc})
             if rc != 0:
                 if not self.t.quiet:
@@ -709,7 +738,16 @@ class Update:
                 again = self.cmd.say("update", "--dry-run") if mid == "err.update.todo" else \
                     self.cmd.say("update") if mid in AGAIN else None
                 below = self.placing(before, cause if cause is not failure else None, broke)
-                t.error(mid, None if below else again, whole=said, **dict(self.slots, **failure[1]))
+                rows = [("said", said)] if said else []
+                t.refusal_card(
+                    label="update",
+                    state="failed",
+                    why=t.text(mid, **dict(self.slots, **failure[1])),
+                    rows=rows,
+                    fix="" if below else (again or ""),
+                    next_command=bool(not below and again),
+                    err=True,
+                )
                 for line, values in below:
                     t.line(line, err=True, **values)
                 if below and again:  # `next:` stays last
@@ -753,7 +791,12 @@ class Update:
         self.suite_close()
         if short:
             t.flush()
-            t.error(short[0], **short[1])
+            t.refusal_card(
+                label="update",
+                state="failed",
+                why=t.text(short[0], **short[1]),
+                err=True,
+            )
         return code
 
     def place(self, names, ran, wrote, placed):

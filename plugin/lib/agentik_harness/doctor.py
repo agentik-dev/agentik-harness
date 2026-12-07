@@ -1,13 +1,15 @@
 """`doctor`: verify Python floor, launcher on PATH, preferences, Antigravity plugin, and siblings."""
 
-import json
 import os
 import shutil
 import subprocess
 import sys
 
+from agentik_term import term
+
 from . import VERSION
 from .sync import default_agy_plugin_dir
+from .term_io import refuse, term_from_args
 from .vocabulary import discover_vocabulary, load_vocabulary_spec
 from .yaml_lite import load_merged_preferences
 
@@ -51,7 +53,8 @@ def harness_checks(cwd=None, env=None, include_python=True):
             _check(
                 "agy-plugin",
                 "note",
-                "not synced at %s yet; run `agentik harness sync --host agy`" % pdir,
+                "not synced at %s" % pdir,
+                "agentik harness sync --host agy",
             )
         )
 
@@ -106,7 +109,9 @@ def run_doctor(cwd=None, env=None):
                         "agentik-harness install-cli --force",
                     )
                 )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired:
+            checks.append(_check("tool", "unknown", "%s --version timed out" % which_tool, "agentik-harness --version"))
+        except OSError as exc:
             checks.append(_check("tool", "warn", "could not run %s: %s" % (which_tool, exc)))
     else:
         checks.append(
@@ -140,7 +145,8 @@ def run_doctor(cwd=None, env=None):
             _check(
                 "agy-plugin",
                 "note",
-                "not synced at %s yet; run `agentik harness sync --host agy`" % pdir,
+                "not synced at %s" % pdir,
+                "agentik harness sync --host agy",
             )
         )
 
@@ -173,35 +179,70 @@ def run_doctor(cwd=None, env=None):
 
     failed = sum(1 for c in checks if c["status"] == "fail")
     warned = sum(1 for c in checks if c["status"] == "warn")
+    unknown = sum(1 for c in checks if c["status"] == "unknown")
     return {
         "schema": "agentik.doctor/1",
         "ok": True,
         "tool": "harness",
         "failed": failed,
         "warned": warned,
+        "unknown": unknown,
         "checks": checks,
         "provider": "none",
     }
 
 
 def cmd_doctor(args, out, err):
-    _ = err
-    doc = run_doctor()
-    if args.json:
-        out.write(json.dumps(doc, indent=2) + "\n")
-    else:
-        for c in doc["checks"]:
-            tail = " (mend: %s)" % c["remedy"] if c.get("remedy") else ""
-            out.write("%s %s: %s%s\n" % (c["status"], c["name"], c["detail"], tail))
-        if not doc["failed"]:
-            out.write(
-                "\nNext commands:\n"
-                "  Start an interactive project session:\n"
-                "    agentik harness session\n"
-                "    agentik harness session --host claude --profile orchestrator-opus --park\n"
-                "  Run one non-interactive task:\n"
-                '    agentik harness exec --host claude --model opus -- "<prompt>"\n'
-                "  Open the live multi-project session and quota monitor:\n"
-                "    agentik observer watch\n"
-            )
-    return 2 if doc["failed"] else 0
+    env = getattr(args, "_env", None)
+    t = term_from_args(args, out=out, err=err, env=env)
+    if getattr(args, "plain", False) and getattr(args, "json", False):
+        return refuse(t, "doctor", "--json and --plain name two surfaces: give one")
+    doc = run_doctor(env=env)
+    rc = term.grade_exit(doc["checks"])
+    if getattr(args, "json", False):
+        t.json(doc)
+        return rc
+
+    checks = doc["checks"]
+    failed = doc["failed"]
+    warned = doc["warned"]
+    unknown = doc.get("unknown", 0)
+    passed = len(checks) - failed - warned - unknown
+    grade = (
+        "unhealthy" if failed
+        else ("unknown" if unknown else ("degraded" if warned else "healthy"))
+    )
+    rows = [
+        {"state": c["status"], "label": c["name"], "finding": c["detail"]}
+        for c in checks
+    ]
+    tail = []
+    remedies = [c for c in checks if c.get("remedy") and c["status"] != "ok"]
+    if remedies:
+        tail.append("")
+        for c in remedies:
+            tail.append("  fix %s:" % c["name"])
+            tail.append("    %s" % c["remedy"])
+    if not failed:
+        tail.extend([
+            "",
+            "Next commands:",
+            "  Start an interactive project session:",
+            "    agentik harness session",
+            "    agentik harness session --host claude --profile orchestrator-opus --park",
+            "  Run one non-interactive task:",
+            '    agentik harness exec --host claude --model opus -- "<prompt>"',
+            "  Open the live multi-project session and quota monitor:",
+            "    agentik observer watch",
+        ])
+    t.reading(
+        header="agentik harness doctor",
+        grade=grade,
+        rows=rows,
+        need=failed + warned,
+        unknown=unknown,
+        passed=passed,
+        tail=tail,
+        all_rows=True,
+    )
+    return rc

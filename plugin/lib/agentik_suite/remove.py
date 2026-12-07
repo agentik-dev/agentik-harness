@@ -397,8 +397,14 @@ class Remove:
         if self.o["json"]:
             self.json(False, list(steps), held=what)
         else:
-            self.t.error("err.remove.held", what=what)
-            self.t.hint("hint.remove.held.ps" if unread else "hint.remove.held", command=self.again(dry=True))
+            self.t.refusal_card(
+                label="remove",
+                state="refused",
+                why=self.t.text("err.remove.held", what=what),
+                fix=self.again(dry=True),
+                next_command=True,
+                err=True,
+            )
         return 2
 
     def said(self, what):
@@ -622,7 +628,13 @@ class Remove:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             term.append(path, json.dumps(entry) + "\n")
         except OSError as e:
-            self.t.error("err.remove.journal", path=self.shown(path), why=e.strerror or str(e))
+            self.t.refusal_card(
+                label="journal",
+                state="warn",
+                why=self.t.text("err.remove.journal", path=self.shown(path),
+                                why=e.strerror or str(e)),
+                err=True,
+            )
             return wrote
         return wrote + [path]
 
@@ -665,11 +677,26 @@ class Remove:
         t.table(rows)
         if failure:
             t.flush()
-            t.error(mid, self.retry if mid in AGAIN else None, whole=said, **dict(self.slots, **failure[1]))
+            fix_cmd = self.retry if mid in AGAIN else ""
+            rows = [("said", said)] if said else ()
+            t.refusal_card(
+                label="remove",
+                state="failed",
+                why=message,
+                rows=rows,
+                fix=fix_cmd or "",
+                next_command=bool(fix_cmd),
+                err=True,
+            )
         elif lines:
             t.flush()
             for mid, paths in lines:
-                t.error(mid, paths=paths)
+                t.refusal_card(
+                    label="remove",
+                    state="failed",
+                    why=t.text(mid, paths=paths),
+                    err=True,
+                )
         return code
 
 

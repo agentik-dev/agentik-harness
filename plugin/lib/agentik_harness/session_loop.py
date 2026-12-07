@@ -31,6 +31,7 @@ import time
 import uuid
 
 from .band import patch_meter, read_meter, state_dir, valid_conversation_id
+from .term_io import make_term, refuse, term_from_args
 from .yaml_lite import (
     HOST_CONFIG_CHOICES,
     configured_default_host,
@@ -289,6 +290,7 @@ class SessionSupervisor(object):
         self.tty_fd = tty_fd
         self.out = out or sys.stdout
         self.err = err or sys.stderr
+        self._term = make_term(out=self.out, err=self.err, env=self.env)
         self.poll_interval = float(poll_interval)
         self.kill_grace = float(kill_grace)
         self.clock = clock or time.time
@@ -453,7 +455,7 @@ class SessionSupervisor(object):
             ok, why = self.may_rotate(automatic=True, meter=meter)
             if not ok:
                 auto_blocked = True
-                self.err.write("agentik session: auto-rotate stopped: %s; type /exit to switch.\n" % why)
+                self._term.err.write("agentik session: auto-rotate stopped: %s; type /exit to switch." % why)
                 continue
             self.terminate_child()
             return child.wait(), True
@@ -522,7 +524,7 @@ class SessionSupervisor(object):
             try:
                 os.execvp(exe, argv)
             except OSError as exc:
-                self.err.write("agentik session: cannot exec %s: %s\n" % (exe, exc))
+                refuse(self._term, "session", "cannot exec %s: %s" % (exe, exc), state="failed")
                 return 127
         return rc
 
@@ -531,7 +533,7 @@ class SessionSupervisor(object):
             try:
                 self.spawn()
             except OSError as exc:
-                self.err.write("agentik session: cannot start %s: %s\n" % (self.agy_bin, exc))
+                refuse(self._term, "session", "cannot start %s: %s" % (self.agy_bin, exc), state="failed")
                 return 127
             rc, by_signal = self.wait_child()
             self.restore_tty()
@@ -542,16 +544,16 @@ class SessionSupervisor(object):
                 return rc if rc >= 0 else 128 - rc
             ok, why = self.may_rotate(automatic=self.headless, meter=meter)
             if not ok:
-                self.err.write("agentik session: not switching to %s: %s; resume it with:\n" % (succ, why))
-                self.err.write("    %s\n" % self._attach_line(meter, succ))
+                self._term.err.write("agentik session: not switching to %s: %s; resume it with:" % (succ, why))
+                self._term.err.write("    %s" % self._attach_line(meter, succ))
                 return rc if rc >= 0 else 0
             now_ts = self.clock()
             self.rotations.append(now_ts)
             if cid:
                 patch_meter(cid, {"successor_attached_at": round(now_ts, 3)}, env=self.env, create=False)
             handover = (meter or {}).get("handover_path") or "its handover"
-            self.out.write("Agentik: attached to successor %s from %s\n" % (succ, handover))
-            self.out.flush()
+            self._term.out.write("Agentik: attached to successor %s from %s" % (succ, handover))
+            self._term.out.flush()
             hop_args = strip_pinning_flags(self.args) + ["-r", succ]
             if self.headless:
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
@@ -669,20 +671,21 @@ def _build_claude_session_argv(sess_bin, claude_bin, host_args, profile=None, mo
     return [claude_bin] + claude_flags
 
 
-def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None):
+def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None, term_obj=None):
     err = err or sys.stderr
+    t = term_obj or make_term(err=err, env=env)
     if exec_reattach:
         for k, v in env.items():
             os.environ[k] = str(v)
         try:
             os.execvp(cmd_argv[0], cmd_argv)
         except OSError as exc:
-            err.write("agentik session: cannot start %s: %s\n" % (cmd_argv[0], exc))
+            refuse(t, "session", "cannot start %s: %s" % (cmd_argv[0], exc), state="failed")
             return 127
     try:
         proc = subprocess.run(cmd_argv, env=dict(env))
     except OSError as exc:
-        err.write("agentik session: cannot start %s: %s\n" % (cmd_argv[0], exc))
+        refuse(t, "session", "cannot start %s: %s" % (cmd_argv[0], exc), state="failed")
         return 127
     return proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
 
@@ -690,6 +693,7 @@ def _run_host_passthrough(cmd_argv, env, exec_reattach=False, err=None):
 def cmd_session(args, out, err):
     env = getattr(args, "_env", None)
     env = os.environ if env is None else env
+    t = term_from_args(args, out=out, err=err, env=env)
     host_args = list(args.agy_args or [])
     if host_args and host_args[0] == "--":
         host_args = host_args[1:]
@@ -713,8 +717,7 @@ def cmd_session(args, out, err):
             agy_opt=getattr(args, "agy", None),
         )
     except ValueError as exc:
-        err.write("agentik session: %s\n" % exc)
-        return 2
+        return refuse(t, "session", str(exc))
 
     spath = _search_path(env)
     exec_mode = bool(getattr(args, "exec_reattach", False))
@@ -731,7 +734,7 @@ def cmd_session(args, out, err):
             prompt=prompt,
             park=park,
         )
-        return _run_host_passthrough(cmd_argv, env=env, exec_reattach=exec_mode, err=err)
+        return _run_host_passthrough(cmd_argv, env=env, exec_reattach=exec_mode, err=err, term_obj=t)
 
     if resolved_host == "auggie":
         auggie_bin = env.get("AUGGIE_BIN") or shutil.which("auggie", path=spath) or "auggie"
@@ -741,7 +744,7 @@ def cmd_session(args, out, err):
         auggie_args.extend(host_args)
         if prompt:
             auggie_args.append(prompt)
-        return _run_host_passthrough([auggie_bin] + auggie_args, env=env, exec_reattach=exec_mode, err=err)
+        return _run_host_passthrough([auggie_bin] + auggie_args, env=env, exec_reattach=exec_mode, err=err, term_obj=t)
 
     agy_bin = getattr(args, "agy", None) or env.get("AGY_BIN") or shutil.which("agy", path=spath) or "agy"
     agy_host_args = []
@@ -759,9 +762,12 @@ def cmd_session(args, out, err):
     except (OSError, ValueError):
         tty_fd = None
     if args.headless and tty_fd is not None and not agy_host_args:
-        err.write("agentik session: --headless needs host print-mode flags, for example:\n")
-        err.write("    agentik harness session --headless -- -p 'Run Next act'\n")
-        return 2
+        return refuse(
+            t,
+            "session",
+            "--headless needs host print-mode flags",
+            fix="agentik harness session --headless -- -p 'Run Next act'",
+        )
     sup = SessionSupervisor(
         agy_host_args,
         agy_bin=agy_bin,

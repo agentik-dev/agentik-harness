@@ -330,7 +330,12 @@ def _git_failed(cmd, said, slots):
                 "error": {"code": "git_failed", "message": t.text("err.init.gitfail", **slots),
                           "remedy": None, "said": said}})
         return 1
-    t.error("err.init.gitfail", **slots)
+    t.refusal_card(
+        label="init",
+        state="failed",
+        why=t.text("err.init.gitfail", **slots),
+        err=True,
+    )
     for line in said.splitlines():
         t.line("init.said", err=True, text=line)
     return 1

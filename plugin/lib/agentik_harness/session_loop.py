@@ -541,6 +541,11 @@ class SessionSupervisor(object):
             hop_args = strip_pinning_flags(self.args) + ["-r", succ]
             if self.headless:
                 hop_args += ["-p", HEADLESS_HOP_PROMPT]
+            else:
+                succ_meter = read_meter(succ, env=self.env) or {}
+                if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
+                    hop_args += ["-i", str(succ_meter["initial_prompt"])]
+                    patch_meter(succ, {"initial_prompt_consumed": True}, env=self.env, create=False)
             self._record_launch({"predecessor_cid": cid, "conversation_id": succ,
                                  "rotations": list(self.rotations)})
             if self.exec_reattach:

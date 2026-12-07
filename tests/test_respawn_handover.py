@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import stat
 import threading
 import time
@@ -96,7 +97,8 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(rc, 0, err)
         doc = json.loads(out)
         self.assertEqual((doc["mode"], doc["mode_source"]), ("interactive", "charter"))
-        prompt = doc["request"]["prompt"][0]["text"]
+        self.assertNotIn("prompt", doc["request"])
+        prompt = doc["initial_prompt"]
         self.assertIn("3-line readiness summary", prompt)
         self.assertIn("`Loaded from %s`" % PRED[:8], prompt)
         self.assertIn("Make zero file edits and start zero helpers.", prompt)
@@ -127,7 +129,8 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(doc["handover_path"], path)
         self.assertTrue(path.startswith(os.path.join(self.state, "agentik-harness", "sessions", PRED)))
         self.assertEqual(doc["warnings"], [])
-        self.assertIn(path, doc["request"]["prompt"][0]["text"])
+        self.assertNotIn("prompt", doc["request"])
+        self.assertIn(path, doc["initial_prompt"])
 
     # refusals
 
@@ -179,14 +182,17 @@ class RespawnHandoverTest(HarnessBase):
             rc, out, err = self.run_cli("respawn", "--ephemeral")
         self.assertEqual(rc, 0, err)
         self.assertIn("respawn: started interactive successor %s" % SUCC, out)
-        self.assertIn("\n    cd %s && agy -r %s\n" % (self.repo, SUCC), out)
+        expected_orient = "Read %s and orient (3-line summary, wait for instruction)." % path
+        self.assertIn(
+            "\n    cd %s && agy -r %s -i %s\n" % (self.repo, SUCC, shlex.quote(expected_orient)),
+            out,
+        )
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
         create = fake.by_method("CreateConversation")[0]
         self.assertEqual(create["tags"], ["agentik", "respawn", "interactive"])
         self.assertEqual(create["projectId"], "proj-1")
-        self.assertIn("3-line readiness summary", create["prompt"][0]["text"])
-        self.assertIn(path, create["prompt"][0]["text"])
+        self.assertNotIn("prompt", create)
         update = fake.by_method("UpdateConversation")[0]
         self.assertEqual(update, {"conversationId": PRED, "annotations": {"tags": ["agentik", "handed-over"]}})
 
@@ -205,6 +211,14 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(succ["model"], "Gemini 4 Carbon")
         self.assertEqual(succ["handover_state"], "none")
         self.assertEqual(succ["session_mode"], "interactive")
+        self.assertIn("3-line readiness summary", succ["initial_prompt"])
+        self.assertIn(path, succ["initial_prompt"])
+        self.assertFalse(succ.get("initial_prompt_consumed"))
+        ip_path = os.path.join(session_dir(SUCC), "initial-prompt.txt")
+        self.assertTrue(os.path.isfile(ip_path))
+        self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
+        with open(ip_path, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), succ["initial_prompt"])
 
     def test_unattended_charter_live_archives_and_reports_json(self):
         self.live_env()
@@ -226,6 +240,8 @@ class RespawnHandoverTest(HarnessBase):
         self.assertTrue(update["annotations"]["archived"])
         self.assertEqual(read_meter(PRED)["handover_path"], os.path.abspath(self.charter))
         self.assertEqual(read_meter(SUCC)["session_mode"], "unattended")
+        self.assertNotIn("initial_prompt", read_meter(SUCC))
+        self.assertFalse(os.path.exists(os.path.join(session_dir(SUCC), "initial-prompt.txt")))
 
     def test_tag_failure_is_a_warning_not_a_failure(self):
         self.live_env()

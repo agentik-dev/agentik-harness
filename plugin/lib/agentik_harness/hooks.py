@@ -35,6 +35,7 @@ from .band import (
     read_meter,
     session_dir,
     state_dir,
+    transcript_parent_cid,
     valid_conversation_id,
 )
 from .decisions_bridge import is_gated_path
@@ -100,7 +101,9 @@ def _resolve_hook_workspace(payload, env=None):
             pmeter = read_meter(parent_from_meter, env=env)
             if pmeter and pmeter.get("workspace"):
                 fallbacks.append(pmeter["workspace"])
-    pcid = extract_parent_cid(payload)
+    pcid = extract_parent_cid(payload) or transcript_parent_cid(
+        cid, payload.get("transcriptPath"), env=env
+    )
     if pcid:
         pmeter = read_meter(pcid, env=env)
         if pmeter and pmeter.get("workspace"):
@@ -196,12 +199,33 @@ def resolve_handover_target(repo, meter=None):
     return max(candidates, key=lambda p: (os.path.getmtime(p) if os.path.exists(p) else 0, p))
 
 
+def _is_child_conversation(cid, payload, meter, env=None):
+    """Return `(True, parent_cid)` for child subagents; `(False, None)` otherwise."""
+    payload = payload if isinstance(payload, dict) else {}
+    meter = meter if isinstance(meter, dict) else {}
+    existing = str(meter.get("parent_cid") or "").strip()
+    if existing:
+        return True, existing
+    from_payload = extract_parent_cid(payload)
+    if from_payload:
+        return True, from_payload
+    from_transcript = transcript_parent_cid(
+        cid, transcript_path=payload.get("transcriptPath"), env=env
+    )
+    if from_transcript:
+        if cid and valid_conversation_id(cid) and cid != "local":
+            patch_env = env if (env and ("XDG_STATE_HOME" in env or "HOME" in env)) else None
+            patch_meter(cid, {"parent_cid": from_transcript}, env=patch_env)
+        return True, from_transcript
+    return False, None
+
+
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     """Apply the `Stop` handover predicates; return `(fire, why)`.
 
-    `why` names the first failing predicate (`below-respawn`, `termination`,
-    `not-idle`, `continuation`, `latched`, `swarm-active`, `opt-out`,
-    `bare-interactive`) or, when
+    `why` names the first failing predicate (`child-worker`, `below-respawn`,
+    `termination`, `not-idle`, `continuation`, `latched`, `swarm-active`,
+    `opt-out`, `bare-interactive`) or, when
     `fire` is true, the trigger: `respawn`, `wave-boundary` for a `/swarm`
     coordinator whose roster is closed (or whose new wave was refused) past the wave
     cutoff, or `drain-cap` when live workers have outlasted the drain ceiling.
@@ -209,6 +233,15 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     payload = payload or {}
     meter = meter or {}
     ctx_cfg = ctx_cfg or {}
+    cid = str(
+        payload.get("conversationId")
+        or payload.get("conversation_id")
+        or meter.get("conversation_id")
+        or ""
+    )
+    is_child, _parent = _is_child_conversation(cid, payload, meter, env=env)
+    if is_child or meter.get("swarm_worker"):
+        return False, "child-worker"
     tokens, _ceiling, respawn, cutoff, drain = _ctx_thresholds(meter, ctx_cfg)
     swarm_active = bool(meter.get("swarm_active"))
     at_respawn = meter.get("mark") == "RESPAWN" or tokens >= respawn
@@ -489,7 +522,7 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
     tpath = payload.get("transcriptPath")
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
-    parent_cid = extract_parent_cid(payload)
+    parent_cid = extract_parent_cid(payload) or transcript_parent_cid(cid, tpath, env=env)
     snap = collect_band_snapshot(
         cwd=cwd,
         refresh=(event == "SessionStart"),
@@ -913,7 +946,7 @@ def _handle_stop(payload, env=None):
         return {"decision": "stop"}
     agy_pid = extract_agy_pid(payload)
     launch_id = extract_launch_id(env)
-    parent_cid = extract_parent_cid(payload)
+    parent_cid = extract_parent_cid(payload) or transcript_parent_cid(cid, tpath, env=env)
     if tpath:
         collect_band_snapshot(
             cwd=cwd,
@@ -941,6 +974,9 @@ def _handle_stop(payload, env=None):
     meter = read_meter(cid, env) or {}
     if _is_swarm_worker(cid, tpath, meter, env):
         # Never auto-hand-over a /swarm worker: its board belongs to the coordinator.
+        return {"decision": "stop"}
+    is_child, _ = _is_child_conversation(cid, payload, meter, env=env)
+    if is_child:
         return {"decision": "stop"}
     prefs, _ = load_merged_preferences(cwd=pref_cwd, env=env)
     ctx_cfg = prefs.get("context") or {}

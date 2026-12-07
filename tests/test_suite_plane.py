@@ -171,6 +171,7 @@ class SuitePlaneBase(unittest.TestCase):
             "XDG_CACHE_HOME": self.cache,
             "XDG_STATE_HOME": self.state,
             "XDG_CONFIG_HOME": self.config,
+            "AGENTIK_SKIP_SOURCE_PULL": "1",
         }
         env.update(extra)
         return env
@@ -555,6 +556,273 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         self.assertIn("    agentik harness session", out_u)
         self.assertIn('    agentik harness exec --host claude --model opus -- "<prompt>"', out_u)
         self.assertIn("    agentik observer watch", out_u)
+
+    def test_update_refreshes_agentik_harness_and_skips_legacy_suite_plugin(self):
+        self.make_stub(
+            "claude",
+            "#!/usr/bin/python3\nimport os, sys\n"
+            "if sys.argv[1:3] == ['plugin', 'update'] and len(sys.argv) >= 4 and sys.argv[3] == 'suite@agentik':\n"
+            "    sys.stderr.write('suite@agentik is removed\\n')\n"
+            "    sys.exit(1)\n"
+            + CLAUDE_STUB.split("\n", 1)[1],
+        )
+        self.make_stub(
+            "ps",
+            "#!/bin/sh\necho \"1 /sbin/launchd\"\n"
+            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n",
+        )
+        # Seed marketplace and installed plugins including legacy suite@agentik and harness@agentik 0.2.8
+        pdir = os.path.join(self.home, ".claude", "plugins")
+        mk_loc = os.path.join(pdir, "marketplaces", "agentik")
+        os.makedirs(os.path.join(mk_loc, ".claude-plugin"), exist_ok=True)
+        with open(os.path.join(mk_loc, ".claude-plugin", "marketplace.json"), "w", encoding="utf-8") as mf:
+            json.dump({
+                "name": "agentik",
+                "plugins": [
+                    {"name": "session", "description": "Session budget."},
+                    {"name": "harness", "description": "Harness driver."},
+                ],
+            }, mf)
+        with open(os.path.join(pdir, "known_marketplaces.json"), "w", encoding="utf-8") as mkf:
+            json.dump({"agentik": {"source": {"source": "github", "repo": "agentik-dev/agentik-commons"},
+                                   "installLocation": mk_loc}}, mkf)
+        with open(os.path.join(self.home, "versions.json"), "w", encoding="utf-8") as vf:
+            json.dump({"session@agentik": "1.0.0", "harness@agentik": "0.2.8"}, vf)
+
+        # Install session and harness@0.2.8 via stub claude, then inject stale suite@agentik
+        subprocess.run([os.path.join(self.stubs, "claude"), "plugin", "install", "session@agentik"],
+                       env=self.make_env(), check=True)
+        subprocess.run([os.path.join(self.stubs, "claude"), "plugin", "install", "harness@agentik"],
+                       env=self.make_env(), check=True)
+        h_exe = os.path.join(pdir, "cache", "agentik", "harness", "0.2.8", "bin", "agentik-harness")
+        subprocess.run([h_exe, "install-cli"], env=self.make_env(), check=True)
+        shutil.copy2(DOOR_SH, os.path.join(self.bindir, "agentik"))
+        os.chmod(os.path.join(self.bindir, "agentik"), 0o755)
+        self.assertEqual(self.run_inproc("sync", "--host", "claude")[0], 0)
+        ip_path = os.path.join(pdir, "installed_plugins.json")
+        with open(ip_path, encoding="utf-8") as ipf:
+            ip_doc = json.load(ipf)
+        ip_doc["plugins"]["suite@agentik"] = [{"scope": "user", "version": "0.2.7", "installPath": "/nonexistent"}]
+        with open(ip_path, "w", encoding="utf-8") as ipf:
+            json.dump(ip_doc, ipf)
+
+        # Bump available versions in stub marketplace and run update
+        with open(os.path.join(self.home, "versions.json"), "w", encoding="utf-8") as vf:
+            json.dump({"session@agentik": "1.1.0", "harness@agentik": "0.2.9"}, vf)
+        rc, out, err = self.run_exec(LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json")
+        self.assertEqual(rc, 0, out + err)
+        upd = json.loads(out)
+        self.assertTrue(upd["ok"])
+        harness_row = [t for t in upd["tools"] if t["name"] == "harness"][0]
+        self.assertEqual((harness_row["from"], harness_row["to"], harness_row["launcher"]),
+                         ("0.2.8", "0.2.9", "0.2.9"))
+        self.assertTrue(any(s["name"] == "suite" for s in upd["skipped"]))
+        with open(os.path.join(self.home, "claude_calls.log"), encoding="utf-8") as cf:
+            calls = cf.read()
+        self.assertIn("plugin update harness@agentik", calls)
+        self.assertNotIn("plugin update suite@agentik", calls)
+
+    def test_claude_only_box_runs_sync_in_setup_update_and_sync_cli(self):
+        # Claude-only box: claude present, agy and auggie absent, no ~/.gemini
+        self.make_stub("claude", CLAUDE_STUB)
+        self.make_stub(
+            "ps",
+            "#!/bin/sh\necho \"1 /sbin/launchd\"\n"
+            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n",
+        )
+        self.assertEqual(resolve_hosts(None, self.make_env(include_bindir=False)), ("claude",))
+
+        # 1. `sync --host claude` and `sync --host all` exit 0 when ~/.gemini and agy are absent
+        rc_sc, out_sc, err_sc = self.run_inproc("sync", "--host", "claude", "--json")
+        self.assertEqual(rc_sc, 0, err_sc)
+        self.assertTrue(json.loads(out_sc)["ok"])
+        cset = os.path.join(self.home, ".claude", "settings.json")
+        self.assertTrue(os.path.isfile(cset))
+        with open(cset, encoding="utf-8") as cf:
+            self.assertIn("statusline --host claude", json.load(cf)["statusLine"]["command"])
+        os.unlink(cset)
+
+        rc_sa, out_sa, err_sa = self.run_inproc("sync", "--host", "all", self.work, "--json")
+        self.assertEqual(rc_sa, 0, err_sa)
+        self.assertTrue(json.loads(out_sa)["ok"])
+        shutil.rmtree(os.path.join(self.home, ".gemini"), ignore_errors=True)
+        if os.path.isfile(cset):
+            os.unlink(cset)
+
+        # 2. `setup --dry-run --json` auto-detects claude-only and plans `sync --host claude`
+        rc_d, out_d, err_d = self.run_exec(SETUP_SH, "--dry-run", "--json")
+        self.assertEqual(rc_d, 0, err_d)
+        dry = json.loads(out_d)
+        self.assertEqual(dry["hosts"], ["claude"])
+        self.assertTrue(any(s["id"] == "host" and s["state"] == "todo" and "sync --host claude" in (s["command"] or "")
+                            for s in dry["steps"]))
+
+        # 3. `setup --yes --json` applies sync and writes Claude statusLine without ~/.gemini
+        rc_a, out_a, err_a = self.run_exec(SETUP_SH, "--yes", "--json")
+        self.assertEqual(rc_a, 0, out_a + err_a)
+        applied = json.loads(out_a)
+        self.assertTrue(applied["ok"])
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".gemini")))
+        with open(cset, encoding="utf-8") as cf:
+            self.assertIn("statusline --host claude", json.load(cf)["statusLine"]["command"])
+
+        # 4. If Claude settings lose statusLine, `update --yes --json` re-syncs claude cleanly
+        with open(cset, "w", encoding="utf-8") as cf:
+            json.dump({"model": "opus"}, cf)
+        door = os.path.join(self.bindir, "agentik")
+        rc_u, out_u, err_u = self.run_exec(door, "update", "--yes", "--json")
+        self.assertEqual(rc_u, 0, out_u + err_u)
+        upd = json.loads(out_u)
+        self.assertTrue(upd["ok"])
+        self.assertTrue(any("sync --host claude" in c for c in upd["ran"]))
+        with open(cset, encoding="utf-8") as cf:
+            self.assertIn("statusline --host claude", json.load(cf)["statusLine"]["command"])
+
+    def test_source_checkout_refresh_via_sources_json_and_config_yaml(self):
+        from agentik_suite.checkouts import record_sources, state_sources_path
+
+        self.make_stub("claude", CLAUDE_STUB)
+        self.make_stub(
+            "ps",
+            "#!/bin/sh\necho \"1 /sbin/launchd\"\n"
+            "echo \"2 /bin/sh AGENTIK_PRUNE_PROBE=$AGENTIK_PRUNE_PROBE\"\n",
+        )
+        # 1. With no sources.json and no config.yaml sources:, update pulls zero git checkouts
+        rc_0, out_0, err_0 = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_0, 0, out_0 + err_0)
+        upd_0 = json.loads(out_0)
+        self.assertTrue(upd_0["ok"])
+        self.assertFalse(any("pull --ff-only" in c for c in upd_0["ran"]))
+
+        # 2. Build local bare remotes and clean clones for agentik-harness + sibling agentik-observer
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["GIT_AUTHOR_NAME"] = "Test"
+        git_env["GIT_COMMITTER_NAME"] = "Test"
+        git_env["GIT_AUTHOR_EMAIL"] = "test" + "@example.invalid"
+        git_env["GIT_COMMITTER_EMAIL"] = "test" + "@example.invalid"
+
+        remotes = os.path.join(self.tmp, "remotes")
+        src_root = os.path.join(self.tmp, "src")
+        h_remote = os.path.join(remotes, "agentik-harness.git")
+        o_remote = os.path.join(remotes, "agentik-observer.git")
+        h_local = os.path.join(src_root, "agentik-harness")
+        o_local = os.path.join(src_root, "agentik-observer")
+        for r in (h_remote, o_remote):
+            os.makedirs(r, exist_ok=True)
+            subprocess.run(["git", "init", "--bare", "-q", r], env=git_env, check=True)
+
+        # Seed harness remote + clone
+        h_seed = os.path.join(self.tmp, "seed-h")
+        subprocess.run(["git", "clone", "-q", h_remote, h_seed], env=git_env, capture_output=True, check=True)
+        os.makedirs(os.path.join(h_seed, "plugin", "lib"), exist_ok=True)
+        os.makedirs(os.path.join(h_seed, "plugin", "bin"), exist_ok=True)
+        os.makedirs(os.path.join(h_seed, "plugin", ".claude-plugin"), exist_ok=True)
+        with open(os.path.join(h_seed, "plugin", "lib", "agentik-tool.conf"), "w", encoding="utf-8") as fh:
+            fh.write("tool_name=agentik-harness\nremedy=agentik-harness\nrunner=agentik-harness\nold_name=\nold_state=\n")
+        with open(os.path.join(h_seed, "plugin", ".claude-plugin", "plugin.json"), "w", encoding="utf-8") as fh:
+            json.dump({"name": "harness", "version": "0.2.8"}, fh)
+        h_inst = os.path.join(h_seed, "plugin", "bin", "agentik-harness")
+        with open(h_inst, "w", encoding="utf-8") as fh:
+            fh.write(
+                "#!/bin/sh\n"
+                "echo \"$*\" >> \"$HOME/harness_install.log\"\n"
+                "exit 0\n"
+            )
+        os.chmod(h_inst, 0o755)
+        subprocess.run(["git", "-C", h_seed, "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", h_seed, "commit", "-q", "-m", "init"], env=git_env, check=True)
+        subprocess.run(["git", "-C", h_seed, "push", "-q", "origin", "HEAD"], env=git_env, check=True)
+        subprocess.run(["git", "clone", "-q", h_remote, h_local], env=git_env, check=True)
+
+        # Seed observer remote + clone
+        o_seed = os.path.join(self.tmp, "seed-o")
+        subprocess.run(["git", "clone", "-q", o_remote, o_seed], env=git_env, capture_output=True, check=True)
+        with open(os.path.join(o_seed, "pyproject.toml"), "w", encoding="utf-8") as fh:
+            fh.write('[project]\nname = "agentik-observer"\nversion = "0.1.0"\n')
+        subprocess.run(["git", "-C", o_seed, "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", o_seed, "commit", "-q", "-m", "init"], env=git_env, check=True)
+        subprocess.run(["git", "-C", o_seed, "push", "-q", "origin", "HEAD"], env=git_env, check=True)
+        subprocess.run(["git", "clone", "-q", o_remote, o_local], env=git_env, check=True)
+
+        # Record sources.json from fake harness checkout (detecting sibling observer)
+        env = self.make_env(AGENTIK_SKIP_SOURCE_PULL="")
+        recorded_path = record_sources(os.path.join(h_local, "plugin", "lib"), env)
+        self.assertEqual(recorded_path, state_sources_path(env))
+        with open(recorded_path, encoding="utf-8") as rfh:
+            recorded = json.load(rfh)
+        self.assertEqual(recorded["agentik-harness"], os.path.realpath(h_local))
+        self.assertEqual(recorded["agentik-observer"], os.path.realpath(o_local))
+
+        # Push upstream updates to both remotes
+        with open(os.path.join(h_seed, "plugin", ".claude-plugin", "plugin.json"), "w", encoding="utf-8") as fh:
+            json.dump({"name": "harness", "version": "0.2.9"}, fh)
+        subprocess.run(["git", "-C", h_seed, "commit", "-qam", "bump"], env=git_env, check=True)
+        subprocess.run(["git", "-C", h_seed, "push", "-q", "origin", "HEAD"], env=git_env, check=True)
+
+        with open(os.path.join(o_seed, "VERSION.txt"), "w", encoding="utf-8") as fh:
+            fh.write("0.2.0\n")
+        subprocess.run(["git", "-C", o_seed, "add", "VERSION.txt"], env=git_env, check=True)
+        subprocess.run(["git", "-C", o_seed, "commit", "-qm", "bump"], env=git_env, check=True)
+        subprocess.run(["git", "-C", o_seed, "push", "-q", "origin", "HEAD"], env=git_env, check=True)
+
+        # Stub uv and installed agentik-observer binary
+        self.make_stub("agentik-observer")
+        self.make_stub("uv", "#!/bin/sh\necho \"$*\" >> \"$HOME/uv_calls.log\"\nexit 0\n")
+
+        # Dry run shows source pull + reinstall plan
+        rc_dry, out_dry, err_dry = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_dry, 0, err_dry)
+        dry_steps = json.loads(out_dry)["steps"]
+        self.assertTrue(any(s["id"] == "source" and "pull --ff-only" in (s["command"] or "") for s in dry_steps))
+
+        # Real update pulls both clean checkouts and reinstalls observer + harness
+        rc_u, out_u, err_u = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_u, 0, out_u + err_u)
+        upd = json.loads(out_u)
+        self.assertTrue(upd["ok"])
+        self.assertTrue(os.path.isfile(os.path.join(o_local, "VERSION.txt")))
+        with open(os.path.join(h_local, "plugin", ".claude-plugin", "plugin.json"), encoding="utf-8") as pf:
+            self.assertEqual(json.load(pf)["version"], "0.2.9")
+        with open(os.path.join(self.home, "uv_calls.log"), encoding="utf-8") as uvf:
+            self.assertIn("tool install " + os.path.realpath(o_local), uvf.read())
+        with open(os.path.join(self.home, "harness_install.log"), encoding="utf-8") as hlf:
+            self.assertIn("install-cli", hlf.read())
+
+        # Also verify config.yaml `sources:` is honored when sources.json is absent
+        os.unlink(recorded_path)
+        cfg_file = os.path.join(self.config, "agentik", "config.yaml")
+        os.makedirs(os.path.dirname(cfg_file), exist_ok=True)
+        with open(cfg_file, "w", encoding="utf-8") as cf:
+            cf.write("sources:\n  agentik-harness: %s\n" % h_local)
+        rc_c, out_c, err_c = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        self.assertTrue(any(s["id"] == "source" and h_local in (s["command"] or "")
+                            for s in json.loads(out_c)["steps"]))
+
+        # Dirty working tree skips pull cleanly; missing/offline remote is a non-fatal warning
+        with open(os.path.join(h_local, "DIRTY.txt"), "w", encoding="utf-8") as df:
+            df.write("untracked\n")
+        rc_dirty, out_dirty, err_dirty = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_dirty, 0, err_dirty)
+        self.assertFalse(any(s["id"] == "source" for s in json.loads(out_dirty)["steps"]))
+        os.unlink(os.path.join(h_local, "DIRTY.txt"))
+
+        shutil.rmtree(h_remote)
+        rc_off, out_off, err_off = self.run_exec(
+            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+        )
+        self.assertEqual(rc_off, 0, out_off + err_off)
+        self.assertTrue(json.loads(out_off)["ok"])
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ import time
 
 import agentik_install
 
-from . import pick, plan, term, tools
+from . import checkouts, pick, plan, term, tools
 
 CLAUDE_WALL = 600
 WALL = 120
@@ -860,6 +860,8 @@ def _run(cmd, names, hosts=None):
         else:
             failure = ("err.setup.interrupted.idle", {}, INTERRUPTED, "interrupted")
     _ignore()  # from here the report and the journal end
+    if not failure:
+        checkouts.record_sources(cmd.lib, env, cwd=getattr(cmd, "cwd", None))
     steps = build()
     return report(cmd, names, steps, ran, wrote, failure, journal_path(env, home), home,
                   int(round(time.time() - began)))

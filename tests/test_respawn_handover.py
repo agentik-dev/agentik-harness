@@ -469,3 +469,49 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("90k/350k (26% RESPAWN)", line3)
         self.assertEqual(read_meter(cid)["mark"], "RESPAWN")
         self.assertEqual(read_meter(cid)["compacted_count"], 1)
+
+    def test_respawn_done_marks_completed_without_http_calls(self):
+        self.live_env()
+        patch_meter(PRED, {"workspace": self.repo, "estimated_tokens": 320000})
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--done", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(fake.calls, [])
+        doc = json.loads(out)
+        self.assertTrue(doc["ok"])
+        self.assertTrue(doc["done"])
+        self.assertIsNone(doc["successor_cid"])
+        self.assertEqual(doc["handover_state"], "completed")
+        self.assertEqual(doc["handover_kind"], "done")
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertEqual(meter["handover_kind"], "done")
+        self.assertIsInstance(meter["handed_over_at"], float)
+        self.assertIsNone(meter.get("successor_cid"))
+        self.assertEqual(handover_segment(meter), (None, None))
+
+    def test_respawn_ephemeral_auto_completes_when_next_act_has_no_pending_work(self):
+        self.live_env()
+        done_text = (
+            "## Goal\nFinish work.\n\n## Completed\nAll done.\n\n"
+            "## Working tree and branches\nclean on main\n\n## Next act\nNo pending work remains.\n"
+        )
+        self.write_handover(text=done_text)
+        fake = FakeLS()
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(fake.calls, [])
+        self.assertIn("completed with no pending work", out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "completed")
+        self.assertEqual(meter["handover_kind"], "done")
+        self.assertIsNone(meter.get("successor_cid"))
+
+        # --force overrides auto-done detection and spawns a successor
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral", "--force")
+        self.assertEqual(rc2, 0, err2)
+        self.assertEqual(len(fake.by_method("CreateConversation")), 1)
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)

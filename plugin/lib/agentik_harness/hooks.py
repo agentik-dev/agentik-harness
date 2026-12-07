@@ -263,7 +263,7 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     mode = _session_mode(env, meter)
     if mode == "unattended" and not ctx_cfg.get("auto_handover_unattended", True):
         return False, "opt-out"
-    if mode == "interactive" and not charter:
+    if mode == "interactive":
         if "auto_handover_interactive" in ctx_cfg and ctx_cfg.get("auto_handover_interactive") is not None:
             if not ctx_cfg.get("auto_handover_interactive"):
                 return False, "opt-out"
@@ -339,7 +339,11 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
     if state_path:
         cmd += " --state %s" % shlex.quote(state_path)
     cmd += " --mode %s" % mode
-    steps.append("Run `%s`." % cmd)
+    steps.append(
+        "Run `%s`. If zero pending tasks remain on the goal or charter, run "
+        "`agentik harness respawn --done` instead so no empty successor conversation is spawned."
+        % cmd
+    )
     if mode == "interactive":
         if is_interactive_wrapper(env):
             steps.append(

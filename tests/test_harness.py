@@ -15,6 +15,8 @@ from agentik_harness.band import (
     classify_band,
     collect_band_snapshot,
     format_band_markdown,
+    normalize_auggie_usage,
+    read_auggie_usage,
     read_meter,
     state_dir,
 )
@@ -751,7 +753,7 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         buckets = cached["command"]["data"]["groups"][0]["buckets"]
         self.assertEqual({b["id"] for b in buckets}, {"gemini-5h", "gemini-weekly"})
 
-        with mock.patch(
+        with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": ""}), mock.patch(
             "agentik_harness.band.subprocess.run",
             side_effect=AssertionError("unexpected subprocess call"),
         ):
@@ -1132,6 +1134,173 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         self.assertIn("agentik harness session --host claude --profile orchestrator-opus --park", doc_txt)
         self.assertIn('agentik harness exec --host claude --model opus -- "<prompt>"', doc_txt)
         self.assertIn("agentik observer watch", doc_txt)
+
+    def test_auggie_usage_probing_normalization_cache_and_scrubbed_diagnostics(self):
+        import stat
+
+        # 1. Nested JSON and plain-text normalization
+        nested = {
+            "subscription": {"billing": {"allowance": {"usedCredits": 450, "totalCredits": 1000}}},
+            "renewsAt": "2026-12-31T00:00:00Z",
+        }
+        norm_nested = normalize_auggie_usage(nested)
+        self.assertEqual(norm_nested["credits_used"], 450.0)
+        self.assertEqual(norm_nested["credits_ceiling"], 1000.0)
+        self.assertEqual(norm_nested["used_ratio"], 0.45)
+        self.assertEqual(norm_nested["reset_at"], "2026-12-31T00:00:00Z")
+
+        norm_rem = normalize_auggie_usage({"quota": {"limit": 500, "remaining": 100}})
+        self.assertEqual(norm_rem["used_ratio"], 0.8)
+
+        norm_text = normalize_auggie_usage("Plan: Pro\nUsage: 1,700 / 2,000 credits (85%)\n")
+        self.assertEqual(norm_text["credits_used"], 1700.0)
+        self.assertEqual(norm_text["credits_ceiling"], 2000.0)
+        self.assertEqual(norm_text["used_ratio"], 0.85)
+
+        # 2. Fake auggie CLI returning JSON credit usage via AGENTIK_AUGGIE_BIN
+        fake_auggie = os.path.join(self.tmp, "bin", "auggie")
+        self.write(
+            fake_auggie,
+            "#!/usr/bin/python3\nimport json, sys\n"
+            "if sys.argv[1:] == ['account', 'status', '--json']:\n"
+            "    print(json.dumps({'usage': {'creditsUsed': 720, 'creditsLimit': 1000}, 'email': 'secret' + '@' + 'example.invalid'}))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n",
+        )
+        os.chmod(fake_auggie, 0o755)
+        env = dict(os.environ, AGENTIK_AUGGIE_BIN=fake_auggie, AGENTIK_HOST="auggie")
+        env.pop("AGENTIK_AGY_USAGE_JSON", None)
+
+        aug_res = read_auggie_usage(refresh=True, env=env, now=1796533200.0)
+        self.assertTrue(aug_res["available"])
+        self.assertTrue(aug_res["parsed"])
+        self.assertEqual(aug_res["source"], "live")
+        self.assertEqual(aug_res["used_ratio"], 0.72)
+
+        cache_path = os.path.join(state_dir(env), "auggie-usage.json")
+        self.assertTrue(os.path.isfile(cache_path))
+        self.assertEqual(stat.S_IMODE(os.stat(cache_path).st_mode), 0o600)
+
+        # Cached read succeeds with zero subprocess calls; band snapshot classifies paced at 72%
+        with mock.patch(
+            "agentik_harness.band.subprocess.run",
+            side_effect=AssertionError("should use auggie-usage.json cache"),
+        ):
+            cached_res = read_auggie_usage(refresh=False, ttl_seconds=180, env=env, now=1796533250.0)
+            self.assertEqual(cached_res["source"], "cache")
+            snap = collect_band_snapshot(cwd=self.repo, refresh=False, env=env, host="auggie")
+            self.assertEqual(snap["auggie_usage"]["used_ratio"], 0.72)
+            self.assertEqual(snap["band"]["band"], "paced")
+            self.assertIn("auggie 72%", format_band_markdown(snap))
+            sl_line = render_statusline(
+                {"cwd": self.repo, "client": "auggie", "session_id": "aug-probe-1"},
+                color=False,
+                env=env,
+                now=1796533250.0,
+            )
+            self.assertIn("band paced (auggie 72%)", sl_line)
+
+        # 3. Plain-text fallback when JSON subcommands exit non-zero (via temp PATH)
+        text_bin_dir = os.path.join(self.tmp, "path-bin")
+        text_auggie = os.path.join(text_bin_dir, "auggie")
+        self.write(
+            text_auggie,
+            "#!/bin/sh\n"
+            "if [ \"$1\" = account ] && [ \"$2\" = status ] && [ \"$3\" = \"\" ]; then\n"
+            "  echo 'used: 900'\n"
+            "  echo 'remaining: 100'\n"
+            "  echo 'limit: 1000'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 2\n",
+        )
+        os.chmod(text_auggie, 0o755)
+        env_path = dict(os.environ, PATH=text_bin_dir + ":" + os.environ.get("PATH", ""), AGENTIK_HOST="auggie")
+        env_path.pop("AGENTIK_AUGGIE_BIN", None)
+        env_path.pop("AGENTIK_AGY_USAGE_JSON", None)
+        text_res = read_auggie_usage(refresh=True, env=env_path, now=1796533300.0)
+        self.assertTrue(text_res["parsed"])
+        self.assertEqual(text_res["used_ratio"], 0.9)
+        self.assertEqual(len(text_res["probe_attempts"]), 3)
+        self.assertEqual(text_res["probe_attempts"][2]["format"], "text")
+        self.assertTrue(text_res["probe_attempts"][2]["parsed"])
+
+        # 4. Unrecognized JSON key-shape diagnostics scrub all raw secrets and surface `auggie ?`
+        secret_tok = "tok_live_SECRET_VALUE_999"
+        secret_mail = "private.person" + "@" + "corp.invalid"
+        secret_org = "AcmeSecretOrg"
+        secret_path = "/opt/private-tree/creds"
+        unknown_auggie = os.path.join(self.tmp, "bin", "auggie-unknown")
+        self.write(
+            unknown_auggie,
+            "#!/usr/bin/python3\nimport json, sys\n"
+            "if '--json' in sys.argv:\n"
+            "    print(json.dumps({\n"
+            "        'identity': {'email': %r, 'org': %r, 'token': %r},\n"
+            "        'deep': {'a': {'b': {'c': 'inner'}}},\n"
+            "        'flags': [True, False],\n"
+            "        'tier_code': 3,\n"
+            "    }))\n"
+            "    sys.exit(0)\n"
+            "sys.stderr.write(%r + '/' + %r + '\\n')\n"
+            "sys.exit(1)\n" % (secret_mail, secret_org, secret_tok, secret_path, secret_tok),
+        )
+        os.chmod(unknown_auggie, 0o755)
+        env_unk = dict(os.environ, AGENTIK_AUGGIE_BIN=unknown_auggie)
+        env_unk.pop("AGENTIK_AGY_USAGE_JSON", None)
+
+        snap_unk = collect_band_snapshot(cwd=self.repo, refresh=True, env=env_unk, host="auggie")
+        aug_unk = snap_unk["auggie_usage"]
+        self.assertTrue(aug_unk["available"])
+        self.assertFalse(aug_unk["parsed"])
+        self.assertIsNone(aug_unk["used_ratio"])
+        self.assertIn("auggie ?", format_band_markdown(snap_unk))
+
+        attempts = snap_unk["probe_attempts"]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(
+            attempts[0]["key_shape"],
+            {
+                "identity": {"email": "str", "org": "str", "token": "str"},
+                "deep": {"a": {"b": "dict"}},
+                "flags": "list",
+                "tier_code": "int",
+            },
+        )
+        serialized = json.dumps(snap_unk)
+        for leaked in (secret_tok, secret_mail, secret_org, secret_path):
+            self.assertNotIn(leaked, serialized)
+        with open(cache_path, encoding="utf-8") as cf:
+            cache_raw = cf.read()
+        for leaked in (secret_tok, secret_mail, secret_org, secret_path):
+            self.assertNotIn(leaked, cache_raw)
+
+        # CLI `band --host auggie --json` includes probe_attempts
+        with mock.patch.dict(os.environ, {"AGENTIK_AUGGIE_BIN": unknown_auggie}):
+            rc_b, out_b, err_b = self.run_cli("band", "--host", "auggie", "--refresh", "--json")
+        self.assertEqual(rc_b, 0, err_b)
+        b_doc = json.loads(out_b)
+        self.assertEqual(len(b_doc["probe_attempts"]), 3)
+        self.assertEqual(b_doc["auggie_usage"]["parsed"], False)
+
+        # 5. Local $AUGMENT_HOME/usage.json fallback reads numeric credit keys only
+        aug_home = os.path.join(self.tmp, "augment-home")
+        self.write(
+            os.path.join(aug_home, "usage.json"),
+            json.dumps({
+                "credits_used": 950,
+                "credits_limit": 1000,
+                "token": secret_tok,
+                "user": {"email": secret_mail},
+            }),
+        )
+        env_local = dict(os.environ, AGENTIK_AUGGIE_BIN="", AUGMENT_HOME=aug_home)
+        local_res = read_auggie_usage(refresh=True, env=env_local, now=1796533400.0)
+        self.assertTrue(local_res["parsed"])
+        self.assertEqual(local_res["source"], "local")
+        self.assertEqual(local_res["used_ratio"], 0.95)
+        self.assertNotIn(secret_tok, json.dumps(local_res))
+        self.assertNotIn(secret_mail, json.dumps(local_res))
 
 
 if __name__ == "__main__":

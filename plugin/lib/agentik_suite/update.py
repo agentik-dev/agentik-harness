@@ -36,6 +36,7 @@ PS_WALL = 10
 SUITE = "harness"
 LEGACY_SUITE = "suite"
 SUITE_TOOLS = ("agentik-harness", "agentik-suite")
+OBSERVER_HTTPS_INSTALL = "uv tool install --force git+https://github.com/agentik-dev/agentik-observer.git"
 HOLDS = ("run", "gate", "plan")
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")  # where `ps -E` starts a process's environment
 # setup's failure and ran-nothing lines, as update's own, so update's screen names the verb that
@@ -204,7 +205,9 @@ class Update:
         self.sources = {} if self.env.get("AGENTIK_SKIP_SOURCE_PULL") else checkouts.load_recorded_sources(self.env)
         known = tools.known(self.env, self.cmd.lib)
         allowed = set(known) | {SUITE, LEGACY_SUITE, self.own_short}
-        if "agentik-observer" in self.sources:
+        has_uv = bool(shutil.which("uv", path=self.env.get("PATH", "")))
+        obs_installed = checkouts.observer_installed(self.env)
+        if "agentik-observer" in self.sources or has_uv or obs_installed:
             allowed |= {"agentik-observer", "observer"}
         if "agentik-harness" in self.sources:
             allowed |= {"agentik-harness", "harness"}
@@ -232,9 +235,15 @@ class Update:
         self.tools, self.skips, self.shown, self.absent = [], {}, [], []
         self.suite = None
         for name in self.names:
-            if name in ("agentik-observer", "observer") and "agentik-observer" in self.sources and name not in known:
-                self.shown.append(name)
-                continue
+            if name in ("agentik-observer", "observer"):
+                has_obs_source = "agentik-observer" in self.sources
+                has_obs_uv = has_uv and (obs_installed or name in self.nouns)
+                if name not in known or (rows[name]["kind"] == "absent" and (has_obs_source or has_obs_uv)):
+                    if has_obs_source or has_obs_uv:
+                        self.shown.append(name)
+                    elif name in self.nouns:
+                        self.absent.append(name)
+                    continue
             if name == "agentik-harness" and name not in known:
                 if self.suite_name not in self.shown:
                     self.shown.append(self.suite_name)
@@ -316,6 +325,16 @@ class Update:
             picked.append(("agentik-harness", self.sources["agentik-harness"]))
         return picked
 
+    def _observer_https_fallback(self):
+        """True when observer has no local checkout and should update via anonymous HTTPS uv."""
+        if "agentik-observer" in self.sources:
+            return False
+        if not shutil.which("uv", path=self.env.get("PATH", "")):
+            return False
+        if not self.nouns:
+            return checkouts.observer_installed(self.env)
+        return any(n in ("agentik-observer", "observer") for n in self.nouns)
+
     def source_steps(self):
         steps = []
         for name, repo_path in self.selected_sources():
@@ -329,13 +348,17 @@ class Update:
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
                     steps.append(plan._step(4, "source", "todo", "agentik-observer",
                                             "update.source.reinstall",
-                                            "uv tool install %s" % shlex.quote(repo_path), name=name))
+                                            "uv tool install --force %s" % shlex.quote(repo_path), name=name))
             elif name == "agentik-harness":
                 installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
                 if os.path.isfile(installer) and os.access(installer, os.X_OK):
                     steps.append(plan._step(4, "source", "todo", "agentik-harness",
                                             "update.source.reinstall",
                                             "%s install-cli" % shlex.quote(installer), name=name))
+        if self._observer_https_fallback():
+            steps.append(plan._step(4, "source", "todo", "agentik-observer",
+                                    "update.source.reinstall",
+                                    OBSERVER_HTTPS_INSTALL, name="agentik-observer"))
         return steps
 
     def tail(self, only=None, include_sources=True):
@@ -576,6 +599,16 @@ class Update:
             for sig, handler in saved.items():
                 signal.signal(sig, handler)
 
+    def _run_source_cmd(self, name, command, ran, wrote):
+        """Execute a source refresh/reinstall command, warning cleanly on failure."""
+        res = self.execute({"n": 4, "command": command}, ran, wrote)
+        if res["why"] or res["exit"] != 0:
+            if not self.t.quiet:
+                self.t.line("update.source.warn", err=True, style="hint",
+                            name=name, why=res["last"] or res["why"] or ("exit %s" % res["exit"]))
+            return False
+        return True
+
     def _refresh_sources(self, ran, wrote):
         """Pull clean source-backed checkouts with upstreams and reinstall observer/harness."""
         did_any = False
@@ -597,21 +630,14 @@ class Update:
             did_any = True
             if name == "agentik-observer":
                 if shutil.which("uv", path=self.env.get("PATH", "")) and checkouts.observer_installed(self.env):
-                    res = self.execute({"n": 4, "command": "uv tool install %s" % shlex.quote(repo_path)},
-                                       ran, wrote)
-                    if res["why"] or res["exit"] != 0:
-                        if not self.t.quiet:
-                            self.t.line("update.source.warn", err=True, style="hint",
-                                        name=name, why=res["last"] or res["why"] or ("exit %s" % res["exit"]))
+                    self._run_source_cmd(name, "uv tool install --force %s" % shlex.quote(repo_path), ran, wrote)
             elif name == "agentik-harness":
                 installer = os.path.join(repo_path, "plugin", "bin", "agentik-harness")
                 if os.path.isfile(installer) and os.access(installer, os.X_OK):
-                    res = self.execute({"n": 4, "command": "%s install-cli" % shlex.quote(installer)},
-                                       ran, wrote)
-                    if res["why"] or res["exit"] != 0:
-                        if not self.t.quiet:
-                            self.t.line("update.source.warn", err=True, style="hint",
-                                        name=name, why=res["last"] or res["why"] or ("exit %s" % res["exit"]))
+                    self._run_source_cmd(name, "%s install-cli" % shlex.quote(installer), ran, wrote)
+        if self._observer_https_fallback():
+            if self._run_source_cmd("agentik-observer", OBSERVER_HTTPS_INSTALL, ran, wrote):
+                did_any = True
         return did_any
 
     def _run(self, steps):

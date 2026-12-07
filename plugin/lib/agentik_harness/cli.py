@@ -138,6 +138,7 @@ def build_parser():
     p_band = subs.add_parser("band", help=HARNESS_ONLY_SUMMARIES["band"])
     p_band.add_argument("--repo", default=None)
     p_band.add_argument("--model", default=None)
+    p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
     p_band.add_argument("--refresh", action="store_true")
     p_band.add_argument("--json", action="store_true")
 
@@ -202,8 +203,10 @@ def build_parser():
     p_respawn.add_argument("--project-id", default=None)
     p_respawn.add_argument("--environment-id", default=None)
     p_respawn.add_argument("--archive", action="store_true", help="also archive the predecessor")
+    p_respawn.add_argument("--done", action="store_true",
+                           help="mark handover completed with no pending work and spawn no successor")
     p_respawn.add_argument("--force", action="store_true",
-                           help="start another successor even if one is recorded")
+                           help="start a successor even if one is recorded or Next act looks done")
     p_respawn.add_argument("--dry-run", action="store_true")
     p_respawn.add_argument("--json", action="store_true")
 

@@ -102,6 +102,7 @@ class StopHandoverTest(HookHandoverBase):
         self.assertIn("`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`", reason)
         self.assertIn("`manage_task`", reason)
         self.assertIn("Run `agentik harness respawn --ephemeral --mode interactive`.", reason)
+        self.assertIn("agentik harness respawn --done", reason)
         self.assertNotIn("wave-state.json", reason)
         meter = read_meter(CID)
         self.assertEqual(meter["handover_state"], "requested")
@@ -192,8 +193,17 @@ class StopHandoverTest(HookHandoverBase):
         self.assertEqual(hooks.resolve_handover_target(self.repo, {}),
                          os.path.join(sdir, "2026-12-06-10.md"))
         self.seed()
-        reason = self.stop()["reason"]
         charter = os.path.join(sdir, "2026-12-06-10.md")
+        # Bare interactive tab with a charter on disk still blocks auto-handover
+        self.assertEqual(
+            evaluate_stop_handover(
+                self.stop_payload(), read_meter(CID), DEFAULT_PREFERENCES["context"], env={}, charter=charter
+            ),
+            (False, "bare-interactive"),
+        )
+        self.assertEqual(self.stop()["decision"], "stop")
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            reason = self.stop()["reason"]
         self.assertIn("Update the sitting charter `%s`" % charter, reason)
         self.assertIn("respawn --charter %s --mode interactive" % charter, reason)
 

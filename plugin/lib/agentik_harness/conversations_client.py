@@ -42,6 +42,36 @@ __all__ = [
 ]
 
 HANDOVER_HEADINGS = ("## Goal", "## Completed", "## Working tree and branches", "## Next act")
+DONE_NEXT_ACT_PREFIXES = ("no pending work", "none", "nothing pending")
+
+
+def _next_act_is_done(path):
+    """True when `path`'s `## Next act` body starts with a no-pending-work marker."""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    in_next = False
+    body_lines = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_next:
+            if re.match(r"^##\s+Next act\s*$", stripped, re.IGNORECASE):
+                in_next = True
+            continue
+        if re.match(r"^#{1,6}\s+", stripped):
+            break
+        body_lines.append(line)
+    body = "\n".join(body_lines).strip().lower()
+    if not body:
+        return False
+    return any(
+        body == prefix or (body.startswith(prefix) and not body[len(prefix)].isalnum())
+        for prefix in DONE_NEXT_ACT_PREFIXES
+    )
 HANDOVER_MAX_BYTES = 4096
 RESPAWN_MODES = ("interactive", "unattended")
 _CHARTER_MODE_RE = re.compile(
@@ -421,7 +451,9 @@ def cmd_respawn(args, out, err):
     charter = getattr(args, "charter", None)
     ephemeral = bool(getattr(args, "ephemeral", False))
     handover_arg = getattr(args, "handover", None)
-    if sum((bool(charter), ephemeral, bool(handover_arg))) != 1:
+    done_flag = bool(getattr(args, "done", False))
+    src_count = sum((bool(charter), ephemeral, bool(handover_arg)))
+    if (done_flag and src_count > 1) or (not done_flag and src_count != 1):
         err.write("respawn: pass exactly one of --charter FILE, --ephemeral, or --handover FILE\n")
         return 2
 
@@ -434,13 +466,14 @@ def cmd_respawn(args, out, err):
         return 2
     meter = read_meter(conversation_id=cid, env=env) if cid else None
 
+    source_path = None
+    handover_path = None
     if charter:
         if not os.path.isfile(charter):
             err.write("respawn: charter %s does not exist\n" % charter)
             return 2
         source_path = os.path.abspath(charter)
-        handover_path = None
-    else:
+    elif ephemeral or handover_arg:
         if ephemeral:
             if not cid:
                 err.write(
@@ -451,7 +484,7 @@ def cmd_respawn(args, out, err):
             handover_path = ephemeral_handover_path(cid, env)
         else:
             handover_path = os.path.abspath(handover_arg)
-        if not os.path.isfile(handover_path) or os.path.getsize(handover_path) == 0:
+        if not done_flag and (not os.path.isfile(handover_path) or os.path.getsize(handover_path) == 0):
             err.write(
                 "respawn: handover %s is missing or empty; write it (under %d B) with the headings "
                 "%s, then rerun:\n" % (handover_path, HANDOVER_MAX_BYTES, ", ".join(HANDOVER_HEADINGS))
@@ -460,16 +493,18 @@ def cmd_respawn(args, out, err):
                 "agentik harness respawn --handover %s" % shlex.quote(handover_path))
             err.write("    %s\n" % rerun)
             return 2
-        source_path = handover_path
+        if os.path.isfile(handover_path):
+            source_path = handover_path
 
     state_path = getattr(args, "state", None)
     if state_path and not os.path.isfile(state_path):
         err.write("respawn: state file %s does not exist\n" % state_path)
         return 2
 
+    force = bool(getattr(args, "force", False))
     prior_succ = str((meter or {}).get("successor_cid") or "")
     repo = _respawn_repo(args, meter, env, charter=charter)
-    if prior_succ and not getattr(args, "force", False):
+    if prior_succ and not force:
         err.write(
             "respawn: %s already handed over to %s; attach to it, or pass --force to start "
             "another successor:\n" % (cid, prior_succ)
@@ -477,8 +512,8 @@ def cmd_respawn(args, out, err):
         err.write("    %s\n" % _attach_command(repo, prior_succ))
         return 2
 
-    warnings = validate_handover(handover_path) if handover_path else []
-    if ephemeral and not args.dry_run:
+    warnings = validate_handover(handover_path) if (handover_path and os.path.isfile(handover_path)) else []
+    if ephemeral and handover_path and os.path.isfile(handover_path) and not args.dry_run:
         for target, mode_bits in ((handover_path, 0o600), (os.path.dirname(handover_path), 0o700)):
             try:
                 os.chmod(target, mode_bits)
@@ -486,6 +521,46 @@ def cmd_respawn(args, out, err):
                 pass
     if not cid:
         warnings.append("no conversation id (ANTIGRAVITY_CONVERSATION_ID); meter linkage skipped")
+
+    auto_done = (not done_flag) and (not force) and _next_act_is_done(source_path)
+    if done_flag or auto_done:
+        now = round(time.time(), 3)
+        if not args.dry_run and cid:
+            fields = {
+                "handover_state": "completed",
+                "handover_kind": "done",
+                "handed_over_at": now,
+                "successor_cid": None,
+                "successor_attached_at": None,
+                "fallback_command": None,
+                "handover_error": None,
+            }
+            if source_path is not None:
+                fields["handover_path"] = source_path
+            patch_meter(cid, fields, env=env)
+        doc = {
+            "ok": True,
+            "done": True,
+            "successor_cid": None,
+            "handover_state": "completed",
+            "handover_kind": "done",
+            "handed_over_at": now,
+            "predecessor_cid": cid,
+            "source_path": source_path,
+            "auto_done": auto_done,
+            "warnings": warnings,
+        }
+        if args.dry_run:
+            doc["dry_run"] = True
+        if args.json or args.dry_run:
+            _emit_json(out, doc)
+            return 0
+        out.write("respawn: completed with no pending work (no successor spawned)\n")
+        if source_path:
+            out.write("handover: %s\n" % source_path)
+        for w in warnings:
+            err.write("respawn: warning: %s\n" % w)
+        return 0
 
     mode, mode_source = resolve_respawn_mode(
         getattr(args, "mode", None), charter_path=charter, env=env, meter=meter

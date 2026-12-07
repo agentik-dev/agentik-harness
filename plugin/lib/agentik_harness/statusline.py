@@ -19,6 +19,7 @@ from .band import (
     _count_open_questions,
     _estimate_transcript_tokens,
     _fmt_duration,
+    classify_auggie_band,
     classify_band,
     extract_agy_pid,
     extract_launch_id,
@@ -27,6 +28,7 @@ from .band import (
     modify_meter,
     parse_iso_epoch,
     read_agy_usage,
+    read_auggie_usage,
     read_meter,
     state_dir,
     valid_conversation_id,
@@ -885,8 +887,14 @@ def _build_auggie_state(payload, workspace, prefs, ctx_cfg, cp_pct, rs_pct, env,
             bname, int(round(frac * 100)), int(round(limit_usd))
         )
     else:
-        bname = "steady"
-        quota_txt = "steady ($%d/mo cap)" % int(round(budget_usd))
+        auggie_usage = read_auggie_usage(refresh=False, ttl_seconds=600, env=env, now=now)
+        if auggie_usage.get("used_ratio") is not None:
+            frac = max(0.0, min(1.0, float(auggie_usage["used_ratio"])))
+            bname = classify_auggie_band(frac, prefs=prefs)["band"]
+            quota_txt = "%s (auggie %d%%)" % (bname, int(round(frac * 100)))
+        else:
+            bname = "steady"
+            quota_txt = "%s (auggie ?)" % bname
 
     try:
         os.makedirs(cache_dir, exist_ok=True)

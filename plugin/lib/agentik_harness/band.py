@@ -36,6 +36,7 @@ __all__ = [
     "read_meter",
     "session_dir",
     "state_dir",
+    "transcript_parent_cid",
     "update_meter",
     "valid_conversation_id",
 ]
@@ -45,6 +46,9 @@ COMPACTION_PREV_FLOOR = 350000
 COMPACTION_DROP_CEILING = 60000
 _O_SERIES_RE = re.compile(r"\bo[134](?:-|\b)", re.I)
 _LAUNCH_ID_RE = re.compile(r"\A[A-Za-z0-9-]{8,64}\Z")
+_CHILD_SENDER_RE = re.compile(
+    r"sender=([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+)
 
 
 def extract_launch_id(env=None):
@@ -60,6 +64,57 @@ def extract_parent_cid(payload):
         val = payload.get(key)
         if val and valid_conversation_id(val):
             return str(val)
+    return None
+
+
+def transcript_parent_cid(conversation_id=None, transcript_path=None, env=None):
+    """Return parent UUID from line 1 of a child subagent `transcript.jsonl`, or `None`."""
+    candidates = []
+    if transcript_path:
+        candidates.append(str(transcript_path))
+    if conversation_id and valid_conversation_id(conversation_id) and str(conversation_id) != "local":
+        env_map = os.environ if env is None else env
+        home = env_map.get("HOME") or os.path.expanduser("~")
+        candidates.append(
+            os.path.join(
+                os.path.abspath(home),
+                ".gemini",
+                "antigravity-cli",
+                "brain",
+                str(conversation_id),
+                ".system_generated",
+                "logs",
+                "transcript.jsonl",
+            )
+        )
+    path = next((p for p in candidates if p and os.path.isfile(p)), None)
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.readline(32768)
+    except OSError:
+        return None
+    s = raw.strip()
+    if not s.startswith("{"):
+        return None
+    try:
+        rec = json.loads(s)
+    except ValueError:
+        return None
+    if not isinstance(rec, dict):
+        return None
+    step_index = rec.get("step_index")
+    if step_index != 0 or isinstance(step_index, bool):
+        return None
+    if rec.get("source") != "SYSTEM" or rec.get("type") != "SYSTEM_MESSAGE":
+        return None
+    match = _CHILD_SENDER_RE.search(str(rec.get("content") or ""))
+    if not match:
+        return None
+    pcid = match.group(1)
+    if pcid and valid_conversation_id(pcid) and pcid != str(conversation_id or ""):
+        return pcid
     return None
 
 
@@ -705,6 +760,11 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
     ttl = int((prefs.get("pacing") or {}).get("cache_ttl_seconds", 180))
     raw_usage, source = read_agy_usage(refresh=refresh, ttl_seconds=ttl, env=env)
     meter = read_meter(conversation_id=conversation_id, env=env)
+    eff_parent = (
+        parent_cid
+        or (meter or {}).get("parent_cid")
+        or transcript_parent_cid(conversation_id, transcript_path, env=env)
+    )
     active_model = model or (meter or {}).get("model") or env.get("ANTIGRAVITY_MODEL")
     band_info = classify_band(raw_usage, prefs=prefs, model=active_model)
     if transcript_path or (conversation_id and meter is None):
@@ -719,7 +779,7 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
             band_info=band_info,
             agy_pid=agy_pid,
             launch_id=launch_id,
-            parent_cid=parent_cid,
+            parent_cid=eff_parent,
         )
     elif conversation_id and valid_conversation_id(conversation_id) and conversation_id != "local" and meter is not None:
         live_patch = {}
@@ -727,8 +787,8 @@ def collect_band_snapshot(cwd=None, refresh=False, conversation_id=None, transcr
             live_patch["agy_pid"] = int(agy_pid)
         if launch_id and meter.get("launch_id") != str(launch_id):
             live_patch["launch_id"] = str(launch_id)
-        if parent_cid and valid_conversation_id(parent_cid) and meter.get("parent_cid") != str(parent_cid):
-            live_patch["parent_cid"] = str(parent_cid)
+        if eff_parent and valid_conversation_id(eff_parent) and meter.get("parent_cid") != str(eff_parent):
+            live_patch["parent_cid"] = str(eff_parent)
         prev_ws = meter.get("workspace") or ""
         if prev_ws and is_ignored_workspace_path(prev_ws, env):
             live_patch["workspace"] = clean_ws

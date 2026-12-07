@@ -647,3 +647,74 @@ class SwarmWorkerTest(HookHandoverBase):
                 host="agy",
             )
             self.assertEqual(read_meter(orphan_cid)["workspace"], "")
+
+    def test_child_with_parent_cid_skips_stop_handover(self):
+        parent_uuid = "a7c6fc62-db3d-4ce8-a908-19df2857a04e"
+        child_cid = "conv-child-meter-1"
+        meter = self.seed(child_cid, tokens=330000, parent_cid=parent_uuid)
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            fire, why = evaluate_stop_handover(
+                self.stop_payload(child_cid), meter, DEFAULT_PREFERENCES["context"]
+            )
+            self.assertEqual((fire, why), (False, "child-worker"))
+            resp = self.stop(child_cid)
+        self.assertEqual(resp, {"decision": "stop"})
+        self.assertNotIn("handover_state", read_meter(child_cid))
+        self.assertFalse(os.path.exists(os.path.join(session_dir(child_cid), "handover.latch")))
+
+    def test_child_subagent_detected_from_transcript_line_one(self):
+        parent_uuid = "a7c6fc62-db3d-4ce8-a908-19df2857a04e"
+        msg = (
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+            "<SYSTEM_MESSAGE>\n"
+            "[Message] timestamp=2026-12-07T01:44:03Z sender=%s priority=MESSAGE_PRIORITY_HIGH "
+            "content=Do the task.\n</SYSTEM_MESSAGE>" % parent_uuid
+        )
+        # 1. Via brain/<cid>/.system_generated/logs/transcript.jsonl without transcriptPath in Stop payload
+        child_cid = "11112222-3333-4444-5555-666677778888"
+        self.seed(child_cid, tokens=330000)
+        brain_tpath = os.path.join(
+            self.home,
+            ".gemini",
+            "antigravity-cli",
+            "brain",
+            child_cid,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+        )
+        self.write(
+            brain_tpath,
+            json.dumps({
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": msg,
+            }) + "\n",
+        )
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            fire, why = evaluate_stop_handover(
+                self.stop_payload(child_cid), read_meter(child_cid), DEFAULT_PREFERENCES["context"]
+            )
+            self.assertEqual((fire, why), (False, "child-worker"))
+            self.assertEqual(read_meter(child_cid)["parent_cid"], parent_uuid)
+            resp = self.stop(child_cid)
+        self.assertEqual(resp, {"decision": "stop"})
+        self.assertNotIn("handover_state", read_meter(child_cid))
+        self.assertFalse(os.path.exists(os.path.join(session_dir(child_cid), "handover.latch")))
+
+        # 2. Via explicit transcriptPath on Stop payload
+        child_cid2 = "conv-child-tpath-2"
+        self.seed(child_cid2, tokens=330000)
+        tpath2 = self.transcript([
+            {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": msg},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+             "input_tokens": 325000, "cache_read_tokens": 5000, "output_tokens": 20},
+        ])
+        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            resp2 = self.stop(child_cid2, transcriptPath=tpath2)
+        self.assertEqual(resp2, {"decision": "stop"})
+        m2 = read_meter(child_cid2)
+        self.assertEqual(m2["parent_cid"], parent_uuid)
+        self.assertNotIn("handover_state", m2)
+        self.assertFalse(os.path.exists(os.path.join(session_dir(child_cid2), "handover.latch")))

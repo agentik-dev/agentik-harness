@@ -620,11 +620,15 @@ class SyncDualRenderAndPlugTest(HarnessBase):
         cfg = json.loads(out_c)
         self.assertEqual(cfg["schema"], "agentik.config/1")
 
-        rc_doc, out_doc, err_doc = self.run_cli("doctor", "--json")
+        # The system folders alone: no sibling tool's command is found, so no sibling doctor
+        # reports on this temp home with whatever interpreter its launcher finds.
+        with mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}):
+            rc_doc, out_doc, err_doc = self.run_cli("doctor", "--json")
         self.assertEqual(rc_doc, 0, err_doc)
         doc = json.loads(out_doc)
         self.assertEqual(doc["schema"], "agentik.doctor/1")
         self.assertEqual(doc["failed"], 0)
+        self.assertEqual([g["name"] for g in doc["tools"]], ["harness"])
 
         charter = os.path.join(self.repo, "charter.md")
         self.write(charter, "# Sitting\n")

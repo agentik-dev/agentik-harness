@@ -220,10 +220,18 @@ def _is_child_conversation(cid, payload, meter, env=None):
     return False, None
 
 
+_FALSE_WORDS = ("false", "no", "off", "0")
+
+
 def _interactive_opted_out(ctx_cfg):
-    """True only when `context.auto_handover_interactive` is set and false."""
+    """True only when `context.auto_handover_interactive` is false, no, off or 0, in any case.
+
+    A missing or `None` key and any other value read as true: every interactive tab hands over.
+    """
     val = (ctx_cfg or {}).get("auto_handover_interactive")
-    return val is not None and not val
+    if val is None:
+        return False
+    return str(val).strip().lower() in _FALSE_WORDS
 
 
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):

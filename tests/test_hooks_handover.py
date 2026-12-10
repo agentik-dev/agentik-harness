@@ -259,6 +259,35 @@ class StopHandoverTest(HookHandoverBase):
         self.assertTrue(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
         self.assertEqual(self.stop()["decision"], "stop")
 
+    def test_opt_out_reads_false_no_off_zero_in_any_case(self):
+        # F5: false, no, off, 0 (bool, number or string, any case) opt out; any other value is true
+        self.seed()
+        meter = read_meter(CID)
+        offs = [False, 0, "false", "no", "off", "0", "FALSE", "No", "OFF", "oFf", " no "]
+        ons = [True, 1, "true", "yes", "on", "1", "TRUE", "maybe", "", None]
+        for val in offs:
+            with self.subTest(off=val):
+                self.assertEqual(
+                    evaluate_stop_handover(self.stop_payload(), meter, {"auto_handover_interactive": val}, env={}),
+                    (False, "opt-out"),
+                )
+        for val in ons:
+            with self.subTest(on=val):
+                self.assertEqual(
+                    evaluate_stop_handover(self.stop_payload(), meter, {"auto_handover_interactive": val}, env={}),
+                    (True, "respawn"),
+                )
+        for idx, text in enumerate(("false", "no", "Off", '"FALSE"', "'No'", "0", "OFF")):
+            with self.subTest(config=text):
+                self.write_config("context:\n  auto_handover_interactive: %s\n" % text)
+                cid = "conv-f5-%d" % idx
+                self.seed(cid)
+                self.assertEqual(self.stop(cid)["decision"], "stop")
+                self.assertIn("`context.auto_handover_interactive: false`", json.dumps(self.pre_invocation(cid)))
+        self.write_config("context:\n  auto_handover_interactive: yes\n")
+        self.seed("conv-f5-on")
+        self.assertEqual(self.stop("conv-f5-on")["decision"], "continue")
+
     def test_opt_out_tab_stops_quietly_and_shows_banner_hint(self):
         self.write_config("context:\n  auto_handover_interactive: false\n")
         self.seed()

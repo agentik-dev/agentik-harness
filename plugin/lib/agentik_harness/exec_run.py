@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 
 from .band import state_dir
@@ -406,22 +407,29 @@ _BASH_ESCAPES = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"
 
 
 def _shell_word(text):
-    """`shlex.quote`, or bash's `$'...'` where the text holds a control character (row hw1 n8).
+    """`shlex.quote`, or bash's `$'...'` where the text holds a character the terminal layer
+    strips or breaks on (row hw1 n8; review 1 F1): a C0 or C1 control, a line or paragraph
+    separator, a direction or zero-width control (Unicode categories Cc, Cf, Zl and Zp).
 
-    The refusal card prints a `fix` line on one line, so a quoted newline would be flattened
-    and the command printed would not carry the same prompt.
+    The refusal card prints a `fix` line on one line, so such a character would be flattened or
+    dropped and the command printed would not carry the same prompt. Past ASCII the character
+    goes as its UTF-8 bytes in `\\xHH` form, which bash 3.2 and zsh read alike.
     """
-    if not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+    if not any(_unprintable(ch) for ch in text):
         return shlex.quote(text)
     parts = []
     for ch in text:
         if ch in _BASH_ESCAPES:
             parts.append(_BASH_ESCAPES[ch])
-        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
-            parts.append("\\x%02x" % ord(ch))
+        elif _unprintable(ch):
+            parts.append("".join("\\x%02x" % byte for byte in bytearray(ch.encode("utf-8"))))
         else:
             parts.append(ch)
     return "$'%s'" % "".join(parts)
+
+
+def _unprintable(ch):
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
 
 
 def _emit_refusal(message, remedy=None, as_json=False, out=None, err=None, term_obj=None):

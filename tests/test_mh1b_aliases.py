@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,40 @@ class TestExecAliases(unittest.TestCase):
                 proc = _run(env, ["help", verb])
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self._argv(env), target + ["--help"])
+
+    def test_flag_before_the_verb_is_refused_with_the_moved_line(self):
+        # review 1 F1: the repro lines, the harness called directly and through the door
+        door = os.path.join(os.path.dirname(os.path.dirname(LIB)), "scripts", "agentik")
+        cases = [
+            (["--json", "tasks", "x"], "agentik harness tasks --json x"),
+            (["--no-color", "tasks", "x"], "agentik harness tasks --no-color x"),
+            (["-h", "tasks"], "agentik harness tasks -h"),
+            (["--version", "tasks"], "agentik harness tasks --version"),
+            (["--plain", "message", "--json"], "agentik harness message --plain --json"),
+            (["--help", "message"], "agentik harness message --help"),
+        ]
+        for words, fix in cases:
+            with self.subTest(words=words), tempfile.TemporaryDirectory() as tmp:
+                env = self._fixture(tmp)
+                runs = [[sys.executable, "-m", "agentik_harness.cli_entry"] + words]
+                if os.path.isfile(door):
+                    shutil.copy(door, os.path.join(tmp, "bin", "agentik"))
+                    _write_exe(os.path.join(tmp, "bin", "agentik-harness"),
+                               "#!/bin/sh\nexec %s -m agentik_harness.cli_entry \"$@\"\n"
+                               % sys.executable)
+                    runs.append([os.path.join(tmp, "bin", "agentik"), "harness"] + words)
+                for argv in runs:
+                    proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
+                    self.assertIn(fix, proc.stderr, argv)
+                    self.assertNotIn("not a verb", proc.stdout + proc.stderr)
+
+    def test_target_flags_after_the_verb_are_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = self._fixture(tmp)
+            proc = _run(env, ["message", "--json", "--plain", "--no-color"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(self._argv(env), ["session", "line", "--json", "--plain", "--no-color"])
 
     def test_exit_code_is_the_targets(self):
         for verb, _, _ in ALIASES:

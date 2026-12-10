@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import os
+import shlex
 import shutil
 import sys
 
@@ -134,7 +135,7 @@ def _alias_exec(verb):
 
     def _runner(args, out, err):
         env_map = os.environ if getattr(args, "_env", None) is None else args._env
-        before, after = getattr(args, "_alias_words", ([], list(getattr(args, "words", []) or [])))
+        after = getattr(args, "_alias_words", ([], list(getattr(args, "words", []) or [])))[1]
         path = env_map.get("PATH", "")
         t = make_term(out=out, err=err, env=env_map)
         door = shutil.which("agentik", path=path)
@@ -144,7 +145,7 @@ def _alias_exec(verb):
         exe = "agentik-" + tool
         if not (shutil.which(exe, path=path) or _runnable(os.path.join(os.path.dirname(door), exe))):
             return refuse(t, verb, "%s is not installed" % exe, fix="agentik setup %s" % tool)
-        argv = [door] + list(before) + [tool] + list(words) + list(after)
+        argv = [door, tool] + list(words) + list(after)
         for stream in (out, err):
             with contextlib.suppress(Exception):
                 stream.flush()
@@ -483,7 +484,13 @@ def main(argv=None, out=None, err=None, env=None):
     split = _alias_split(argv)
     if split is not None:  # row mh1b R2: before the global flags are read, so all pass through
         before, verb, after = split
-        ns = argparse.Namespace(verb=verb, words=after, _env=env, _alias_words=(before, after),
+        if before:  # review 1 F1: a harness flag before the verb is refused, never passed or read
+            tool, words = EXEC_ALIASES[verb]
+            moved = " ".join(shlex.quote(w) for w in ["agentik", "harness", verb] + before + after)
+            t = make_term(out=out, err=err, env=env_map)
+            return refuse(t, verb, "%s goes after %s: every word after it reaches agentik %s"
+                          % (" ".join(before), verb, " ".join((tool,) + words)), fix=moved)
+        ns = argparse.Namespace(verb=verb, words=after, _env=env, _alias_words=([], after),
                                 _global_flags={})
         return VERBS[verb](ns, out, err)
 

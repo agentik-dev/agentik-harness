@@ -286,6 +286,7 @@ _SYNC_STATE = {
     "skipped": "note",
     "preserved_custom": "warn",
     "unreadable": "fail",
+    "error": "fail",
 }
 
 

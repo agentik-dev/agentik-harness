@@ -229,15 +229,21 @@ def _is_child_conversation(cid, payload, meter, env=None):
 _FALSE_WORDS = ("false", "no", "off", "0")
 
 
-def _interactive_opted_out(ctx_cfg):
-    """True only when `context.auto_handover_interactive` is false, no, off or 0, in any case.
+def _handover_opted_out(ctx_cfg, key):
+    """True only when `context.<key>` is false, no, off or 0, in any case.
 
-    A missing or `None` key and any other value read as true: every interactive tab hands over.
+    A missing or `None` key and any other value read as true. Both
+    `auto_handover_interactive` and `auto_handover_unattended` are read here.
     """
-    val = (ctx_cfg or {}).get("auto_handover_interactive")
+    val = (ctx_cfg or {}).get(key)
     if val is None:
         return False
     return str(val).strip().lower() in _FALSE_WORDS
+
+
+def _interactive_opted_out(ctx_cfg):
+    """True only when `context.auto_handover_interactive` is false, no, off or 0, in any case."""
+    return _handover_opted_out(ctx_cfg, "auto_handover_interactive")
 
 
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
@@ -281,7 +287,7 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     if swarm_active and not past_drain:
         return False, "swarm-active"
     mode = _session_mode(env, meter)
-    if mode == "unattended" and not ctx_cfg.get("auto_handover_unattended", True):
+    if mode == "unattended" and _handover_opted_out(ctx_cfg, "auto_handover_unattended"):
         return False, "opt-out"
     # Every interactive tab hands over (design/46 4.1a); the wrapper only changes the /exit text
     # and the paste line. A missing or None key reads as true; only an explicit false opts out.

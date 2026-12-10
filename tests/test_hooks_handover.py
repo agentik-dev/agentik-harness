@@ -363,6 +363,28 @@ class StopHandoverTest(HookHandoverBase):
         self.seed("conv-f5-on")
         self.assertEqual(self.stop("conv-f5-on")["decision"], "continue")
 
+    def test_unattended_opt_out_reads_values_as_the_interactive_key_does(self):
+        # fix 2 F6: auto_handover_unattended shares the interactive key's reading
+        self.seed()
+        meter = dict(read_meter(CID), session_mode="unattended")
+        offs = [False, 0, "false", "no", "off", "0", "FALSE", "No", "OFF", "oFf", " no "]
+        ons = [True, 1, "true", "yes", "on", "1", "TRUE", "maybe", "", None]
+        for key in ("auto_handover_unattended", "auto_handover_interactive"):
+            mode_meter = meter if key == "auto_handover_unattended" else dict(meter, session_mode="interactive")
+            for val in offs:
+                with self.subTest(key=key, off=val):
+                    self.assertEqual(
+                        evaluate_stop_handover(self.stop_payload(), mode_meter, {key: val}, env={}),
+                        (False, "opt-out"))
+            for val in ons:
+                with self.subTest(key=key, on=val):
+                    self.assertEqual(
+                        evaluate_stop_handover(self.stop_payload(), mode_meter, {key: val}, env={}),
+                        (True, "respawn"))
+        # each key reads only its own mode
+        self.assertEqual(evaluate_stop_handover(
+            self.stop_payload(), meter, {"auto_handover_interactive": "no"}, env={}), (True, "respawn"))
+
     def test_opt_out_tab_stops_quietly_and_shows_banner_hint(self):
         self.write_config("context:\n  auto_handover_interactive: false\n")
         self.seed()

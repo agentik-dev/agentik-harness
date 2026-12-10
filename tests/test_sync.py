@@ -22,7 +22,7 @@ class AuggieCommandSyncTest(HarnessBase):
             self.assertTrue(text.startswith("---\ndescription: "), path)
             head = text.split("---", 2)[1]
             self.assertNotIn("\nname:", head, path)
-            self.assertNotIn("—", text, path)
+            self.assertNotIn("\u2014", text, path)
             self.assertTrue(all(ord(ch) < 0x1F000 for ch in text), path)
             self.assertIn("\n# ", text, path)
 

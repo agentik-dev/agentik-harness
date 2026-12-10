@@ -15,8 +15,9 @@
 - `agentik harness exec --host auggie` on `--lane subscription` runs `auggie --print <prompt>`
   (plus `--model <m>` when given) and writes the standard `agentik.harness.run/1` record with
   `host: "auggie"`.
-- `sync --host auggie` and `--host all` write portable `.augment/commands/agentik-{decisions,cli-ux,session}.md`
-  command files matching the Antigravity and Claude skill set.
+- `sync --host auggie` and `--host all` write portable `.augment/commands/agentik-<skill>.md`
+  command files for three skills of the Antigravity and Claude skill set (cli-ux, session and the
+  ledger skill).
 
 ## 2. Rulings
 
@@ -41,7 +42,7 @@
 Baseline measured at the pin:
 - `exec --host auggie ...` exits 2 in argparse (`invalid choice`).
 - `sync --host auggie` writes `~/.augment/settings.json`, `.augment/rules/agentik.md` and
-  `AGENTS.md` (with `DECISIONS.md`); no `.augment/commands/`.
+  `AGENTS.md` (when the repo has a ledger); no `.augment/commands/`.
 - `sync --check` exits 2 (`unrecognized arguments`). `--host auggie` already parses on `sync`,
   `band`, `statusline`, `hook` and `session`; only `exec` lacked it.
 

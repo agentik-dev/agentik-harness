@@ -248,7 +248,8 @@ def _parse(argv):
             bad, bad_at = arg, i
     if words[:2] == ["inbox", "answer"]:
         for key, flag in (("pick_label", "--pick"), ("say", "--say")):
-            if opts[key] == "":  # an empty value is none: refused as a bare flag (n320)
+            # an empty or blank value is none: refused as a bare flag (n320, review 1 N3)
+            if isinstance(opts[key], str) and not opts[key].strip():
                 opts[key] = None
                 bare.append((None, flag))
         opts["answer_bare"] = tuple(flag for _, flag in bare)  # R2's one of the two (review 1 F1)

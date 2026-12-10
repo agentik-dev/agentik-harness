@@ -133,7 +133,8 @@ class N319FlagNamedWhole(Base):
 class N320EmptyAnswerIsNone(Base):
 
     def test_empty_value_refused_as_none(self):
-        for words in (("--pick=",), ("--say", ""), ("--say=",)):
+        for words in (("--pick=",), ("--say", ""), ("--say=",), ("--say", " "), ("--say= \t",),
+                      ("--pick", " ")):
             rc, out, err = self.inproc("inbox", "answer", "demo", "1", *words)
             self.assertEqual(rc, 2, err)
             self.assertIn("give the answer as --pick", err, (words, err))

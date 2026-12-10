@@ -399,7 +399,8 @@ def _sources(env, home, public, tree):
         found += [pid, pid.rpartition("@")[2]]
         versions += [e.get("version") for e in (entries if isinstance(entries, list) else ())
                      if isinstance(e, dict)]
-    return {"sources": [v for v in found if v and v != market],
+    # the public name in another case (`respeak@Agentik`) is no source either (n315)
+    return {"sources": [v for v in found if v and v.casefold() != market.casefold()],
             "versions": [v for v in versions if isinstance(v, str)]}
 
 

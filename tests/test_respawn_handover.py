@@ -756,3 +756,59 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(len(fake.by_method("CreateConversation")), 1)
         self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    # fix 2 F1: an interrupt anywhere before the tag call leaves a successor opened with its prompt
+
+    def _respawn_interrupted_at(self, step, pred, succ):
+        """Run `respawn --ephemeral`, raising KeyboardInterrupt when `step` is reached."""
+        real_patch = cc.patch_meter
+        real_open = os.open
+        ls = FakeLS(new_cid=succ)
+
+        def patch(cid, updates, env=None, create=True):
+            if step == "succ-meter-landed" and cid == succ:
+                real_patch(cid, updates, env=env, create=create)
+                raise KeyboardInterrupt()
+            if step == "pred-meter" and cid == pred and "successor_cid" in (updates or {}):
+                raise KeyboardInterrupt()
+            return real_patch(cid, updates, env=env, create=create)
+
+        def opener(path, *a, **kw):
+            if step == "initial-prompt" and str(path).endswith("initial-prompt.txt"):
+                raise KeyboardInterrupt()
+            return real_open(path, *a, **kw)
+
+        def service(method, payload, env=None, timeout=10):
+            if step == "tag" and method == "UpdateConversation":
+                raise KeyboardInterrupt()
+            return ls(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "patch_meter", patch), \
+                mock.patch.object(cc, "call_conversation_service", service), \
+                mock.patch("os.open", opener):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("respawn", "--ephemeral")
+        return ls
+
+    def test_an_interrupt_before_the_tag_leaves_a_successor_opened_with_its_prompt(self):
+        from agentik_harness import hooks
+        for step in ("succ-meter-landed", "initial-prompt", "pred-meter", "tag"):
+            with self.subTest(step=step):
+                pred, succ = "pred-f1-%s" % step, "succ-f1-%s" % step
+                self.live_env(pred)
+                self.write_handover(pred)
+                first = self._respawn_interrupted_at(step, pred, succ)
+                self.assertEqual(len(first.by_method("CreateConversation")), 1)
+                prompt = (read_meter(succ) or {}).get("initial_prompt")
+                self.assertTrue(prompt, "the successor's meter holds no initial_prompt")
+                self.assertIn("Make zero file edits and start zero helpers.", prompt)
+                retry = FakeLS(new_cid="succ-f1-second")
+                with mock.patch.object(cc, "call_conversation_service", retry):
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                self.assertEqual(rc, 2, err)
+                self.assertEqual(retry.by_method("CreateConversation"), [])
+                banner = hooks._handover_callout(read_meter(pred) or {}, self.repo)
+                expected = cc.agy_resume_line(succ, prompt)
+                for name, text in (("retry", out + err), ("banner", banner)):
+                    self.assertGreater(text.count("agy -r "), 0, "%s prints no paste line" % name)
+                    self.assertEqual(text.count("agy -r "), text.count(expected), "%s: %s" % (name, text))

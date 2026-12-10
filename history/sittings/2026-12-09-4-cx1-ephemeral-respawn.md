@@ -17,9 +17,11 @@
 - [x] tests red at the pin and green; doclint, hygiene clean; the full check queued through the gate after this commit
 
 - [x] fix 1 (review 1): F1 [x], F2 [x], F6 [x], F5 [x], F4 [x]; tests, lint, doclint, hygiene clean; the check queued after this commit
+- [ ] fix 2 (review 2): F1 [x], F2 and F3 [ ], F6 [ ]; tests, lint, doclint, hygiene clean; the check queued after the last commit
 
 ## Handover
-- open by level: S3 review of fix 1; F3 goes to the observer at the landing, F7 needs nothing
+- Fix 2: the successor's meter and `initial-prompt.txt` are written before the predecessor's meter, the tag call last; a retry finds a successor the predecessor's meter does not record and records it. An interrupt before the successor's first write lands leaves no local record, the create call's own window, as before.
+- open by level: no review after fix 2, the gate proves it; F3 goes to the observer at the landing, F7 needs nothing
 - Version 0.4.1 after fix 1: plugin-version-check reads any plugin/ change after the commit that set 0.4.0 as red, and the harness has no stamp target. The landing may renumber it.
 - The notice under an explicit false no longer asks for a missing charter: it is passive wherever `evaluate_stop_handover` returns `opt-out`, charter or not.
 - decide, owner: the observer's session (consumer: `unspawned_line` in the observer's verdict). It builds its own `Read <path> and continue`; it should print the meter's `fallback_command` when that is a string.
@@ -32,7 +34,7 @@
 - none
 
 ## Next act
-Review 2 of this row; then the landing at 0.4.1 (above main's, or the next minor if main has moved).
+Fix 2's remaining rulings (F2 and F3, F6), then the full check; then the landing at 0.4.1 (above main's, or the next minor if main has moved).
 
 ## Exit
 closed: R1 to R4 and fix 1 (F1, F2, F4 to F6) built; the full check queued through the gate

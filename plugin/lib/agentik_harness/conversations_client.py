@@ -450,6 +450,49 @@ def attach_command(repo, cid, initial_prompt=None):
 _attach_command = attach_command
 
 
+def successor_attach_command(repo, succ, env=None):
+    """The paste line for a recorded successor, from its meter.
+
+    It carries `-i <initial_prompt>` until the wrapper has started the successor with it
+    (`initial_prompt_consumed`). The refusal, the Stop step, both banners and the wrapper's
+    own refusal all print this line.
+    """
+    succ_meter = read_meter(succ, env=env) if valid_conversation_id(succ) else None
+    succ_meter = succ_meter if isinstance(succ_meter, dict) else {}
+    prompt = None
+    if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
+        prompt = str(succ_meter["initial_prompt"])
+    return attach_command(repo, succ, prompt)
+
+
+def _unrecorded_successor(cid, env):
+    """A successor whose meter names `cid` as its predecessor while `cid`'s meter does not.
+
+    A respawn writes the successor's meter before the predecessor's, so an interrupt between
+    the two leaves this state; the newest such successor is returned, else "".
+    """
+    root = os.path.join(state_dir(env), "sessions")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return ""
+    best = (None, "")
+    for name in names:
+        if name == cid or not valid_conversation_id(name):
+            continue
+        mpath = os.path.join(root, name, "meter.json")
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            mtime = os.path.getmtime(mpath)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("predecessor_cid") == cid:
+            if best[0] is None or mtime > best[0]:
+                best = (mtime, name)
+    return best[1]
+
+
 def _fallback_command(repo, mode, source_path, prompt=None):
     """The line that starts a successor by hand when the conversation service is out.
 
@@ -532,12 +575,28 @@ def cmd_respawn(args, out, err):
     force = bool(getattr(args, "force", False))
     prior_succ = str((meter or {}).get("successor_cid") or "")
     repo = _respawn_repo(args, meter, env, charter=charter)
+    if (cid and not prior_succ and not force and not args.dry_run
+            and str((meter or {}).get("handover_state") or "none") != "completed"):
+        # An interrupt after the successor's meter and before the predecessor's: record it now.
+        prior_succ = _unrecorded_successor(cid, env)
+        if prior_succ:
+            succ_meter = read_meter(prior_succ, env=env) or {}
+            patch_meter(cid, {
+                "handover_state": "completed",
+                "successor_cid": prior_succ,
+                "successor_attached_at": None,
+                "handover_path": succ_meter.get("handover_path"),
+                "handover_mode": succ_meter.get("session_mode"),
+                "handed_over_at": round(time.time(), 3),
+                "fallback_command": None,
+                "handover_error": None,
+            }, env=env)
     if prior_succ and not force:
         err.write(
             "respawn: %s already handed over to %s; attach to it, or pass --force to start "
             "another successor:\n" % (cid, prior_succ)
         )
-        err.write("    %s\n" % _attach_command(repo, prior_succ))
+        err.write("    %s\n" % successor_attach_command(repo, prior_succ, env=env))
         return 2
 
     warnings = validate_handover(handover_path) if (handover_path and os.path.isfile(handover_path)) else []
@@ -682,24 +741,9 @@ def cmd_respawn(args, out, err):
             out.write("start the successor yourself:\n    %s\n" % fallback)
         return 2
 
-    now = round(time.time(), 3)
-    if cid:
-        patch_meter(cid, {
-            "handover_state": "completed",
-            "successor_cid": new_cid,
-            "successor_attached_at": None,
-            "handover_path": source_path,
-            "handover_mode": mode,
-            "handed_over_at": now,
-            "fallback_command": None,
-            "handover_error": None,
-        }, env=env)
-    # The successor is recorded before any later call, so a failure there never lets a retry
-    # start a second one.
-    if pred_update:
-        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
-        if upd_err:
-            warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
+    # Order (fix 2): the successor's meter and initial-prompt.txt, then the predecessor's
+    # meter, then the tag call. An interrupt before the tag leaves a successor that a retry
+    # finds (`_unrecorded_successor`) and opens with its orient-and-park prompt.
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
     new_meter_fields = {
         "predecessor_cid": cid,
@@ -719,6 +763,22 @@ def cmd_respawn(args, out, err):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt_text)
         os.chmod(ip_path, 0o600)
+    now = round(time.time(), 3)
+    if cid:
+        patch_meter(cid, {
+            "handover_state": "completed",
+            "successor_cid": new_cid,
+            "successor_attached_at": None,
+            "handover_path": source_path,
+            "handover_mode": mode,
+            "handed_over_at": now,
+            "fallback_command": None,
+            "handover_error": None,
+        }, env=env)
+    if pred_update:
+        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
+        if upd_err:
+            warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
 
     # The paste line's -i is the very orient-and-park prompt the successor's meter holds.
     attach_prompt = prompt_text if mode == "interactive" else None

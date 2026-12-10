@@ -649,10 +649,13 @@ def _write(cmd, argv, path):
         try:
             box["proc"] = proc = subprocess.Popen(argv, cwd=path, env=dict(cmd.env))
         except OSError:
-            raise cmd.Refusal("no_run", "err.inbox.answer.exec", None, path=argv[0])
-        if "early" in box:
-            os.kill(proc.pid, box["early"])
-        code = proc.wait()
+            if "early" not in box:
+                raise cmd.Refusal("no_run", "err.inbox.answer.exec", None, path=argv[0])
+            code = -box["early"]  # n322: a signal held for a writer that never started ends this process
+        else:
+            if "early" in box:
+                os.kill(proc.pid, box["early"])
+            code = proc.wait()
     finally:
         for sig, handler in saved.items():
             signal.signal(sig, handler)
@@ -682,7 +685,8 @@ def _send(cmd, reads, real, n):
     except ValueError:  # not the main thread: the action stays
         pass
     try:
-        code, _, state = tools.run_all([("line", argv)], cmd.env, deadline=time.monotonic() + WALL)["line"]
+        code, _, state = tools.run_all([("line", argv)], cmd.env, deadline=time.monotonic() + WALL,
+                                       drop={"line"})["line"]  # n323: its stdout is never read
     except (KeyboardInterrupt, status.Signalled):
         return "inbox.answer.why.stopped", {}
     finally:

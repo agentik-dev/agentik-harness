@@ -215,6 +215,7 @@ def _parse(argv):
                 eq, value = True, next(args)[1]
             if eq:
                 opts["pick_label" if flag == "--pick" else "say"] = value
+                opts.setdefault("answer_words", {})[flag] = arg  # the word as typed (n319)
             else:
                 bare.append((i, arg))
         elif words[:1] == ["issues"] and flag in ("--repo", "--as"):
@@ -246,6 +247,10 @@ def _parse(argv):
         elif bad is None:
             bad, bad_at = arg, i
     if words[:2] == ["inbox", "answer"]:
+        for key, flag in (("pick_label", "--pick"), ("say", "--say")):
+            if opts[key] == "":  # an empty value is none: refused as a bare flag (n320)
+                opts[key] = None
+                bare.append((None, flag))
         opts["answer_bare"] = tuple(flag for _, flag in bare)  # R2's one of the two (review 1 F1)
     else:  # any other inbox reads it as before the row: --pick setup's switch, --say no flag (F2)
         for i, flag in bare:
@@ -267,7 +272,8 @@ def _flag_fault(opts, words, verb):
     if answer:
         takes |= {f[0] for f in WRITE_FLAGS}  # --dry-run and --yes, here alone of inbox (R1)
     elif opts["pick_label"] is not None or opts["say"] is not None:
-        return "--pick" if opts["pick_label"] is not None else "--say"
+        flag = "--pick" if opts["pick_label"] is not None else "--say"
+        return opts.get("answer_words", {}).get(flag, flag)  # `--pick=x` named whole, as at the pin (n319)
     for long, short, key in (WRITE_FLAGS + CONFIG_FLAGS + STATUS_FLAGS + DOCTOR_FLAGS + REMOVE_FLAGS + ISSUE_FLAGS
                              + STATUS_ALL_FLAGS + INSTALL_FLAGS + PICK_FLAGS):
         if opts[key] and long not in takes:

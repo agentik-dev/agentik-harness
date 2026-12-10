@@ -491,7 +491,8 @@ def main(argv=None, out=None, err=None, env=None):
             moved = " ".join(shlex.quote(w) for w in ["agentik", "harness", verb] + before + after)
             t = make_term(out=out, err=err, env=env_map)
             return refuse(t, verb, "%s goes after %s: every word after it reaches agentik %s"
-                          % (" ".join(before), verb, " ".join((tool,) + words)), fix=moved)
+                          % (" ".join(shlex.quote(w) for w in before), verb, " ".join((tool,) + words)),
+                          fix=moved)  # row hw1 n14: the words before the verb quoted as the fix line quotes them
         ns = argparse.Namespace(verb=verb, words=after, _env=env, _alias_words=([], after),
                                 _global_flags={})
         return VERBS[verb](ns, out, err)

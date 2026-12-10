@@ -290,6 +290,50 @@ class StopHandoverTest(HookHandoverBase):
         md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
         self.assertIn("```\ncd %s && agy -r %s\n```" % (shlex.quote(self.repo), SUCC), md)
 
+    def test_every_paste_line_is_built_by_the_one_function(self):
+        # fix 2 F2 and F3: each caller's output, listed; -i drops only where the wrapper started it
+        import io
+        from agentik_harness import conversations_client as cc
+        from agentik_harness.session_loop import SessionSupervisor
+        self.seed()
+        patch_meter(CID, {"workspace": self.repo, "successor_cid": SUCC, "handover_state": "completed"})
+        prompt = "Orient and park: make zero file edits and start zero helpers."
+        patch_meter(SUCC, {"predecessor_cid": CID, "initial_prompt": prompt, "workspace": self.repo})
+        self.write(cc.ephemeral_handover_path(CID),
+                   "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
+        stop_prompt = cc.build_handover_prompt(
+            "interactive", handover_path=cc.ephemeral_handover_path(CID), predecessor_cid=CID)
+        wrapper = {"AGENTIK_INTERACTIVE_WRAPPER": "1"}
+
+        def outputs():
+            got = {}
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": CID, "PWD": self.repo}):
+                got["respawn refusal"] = self.run_cli("respawn", "--ephemeral")[2]
+            meter = read_meter(CID)
+            for name, extra in (("no wrapper", {}), ("wrapper", wrapper)):
+                with mock.patch.dict(os.environ, extra):
+                    got["Stop step, %s" % name] = hooks.build_handover_instruction(
+                        CID, meter, {}, "interactive")
+                    got["banner, %s" % name] = hooks._handover_callout(meter, self.repo)
+            got["session_loop attach line"] = SessionSupervisor._attach_line(meter, SUCC, None)
+            return got
+
+        def check(got, succ_prompt):
+            line = cc.attach_command(self.repo, SUCC, succ_prompt)
+            stop_line = "cd <repo> && " + cc.agy_resume_line("<successor>", stop_prompt)
+            for name, text in sorted(got.items()):
+                with self.subTest(caller=name, consumed=succ_prompt is None):
+                    want = stop_line if name.startswith("Stop step") else line
+                    self.assertGreater(text.count("agy -r "), 0, text)
+                    self.assertEqual(text.count("agy -r "), text.count(want), text)
+
+        check(outputs(), prompt)
+        # the wrapper starts the successor with its prompt and marks it consumed: -i drops
+        patch_meter(SUCC, {"initial_prompt_consumed": True})
+        got = outputs()
+        self.assertNotIn(" -i ", "".join(v for k, v in got.items() if not k.startswith("Stop step")))
+        check(got, None)
+
     def test_opt_out_reads_false_no_off_zero_in_any_case(self):
         # F5: false, no, off, 0 (bool, number or string, any case) opt out; any other value is true
         self.seed()

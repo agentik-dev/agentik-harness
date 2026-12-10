@@ -17,7 +17,7 @@
 - [x] tests red at the pin and green; doclint, hygiene clean; the full check queued through the gate after this commit
 
 - [x] fix 1 (review 1): F1 [x], F2 [x], F6 [x], F5 [x], F4 [x]; tests, lint, doclint, hygiene clean; the check queued after this commit
-- [ ] fix 2 (review 2): F1 [x], F2 and F3 [ ], F6 [ ]; tests, lint, doclint, hygiene clean; the check queued after the last commit
+- [ ] fix 2 (review 2): F1 [x], F2 and F3 [x], F6 [ ]; tests, lint, doclint, hygiene clean; the check queued after the last commit
 
 ## Handover
 - Fix 2: the successor's meter and `initial-prompt.txt` are written before the predecessor's meter, the tag call last; a retry finds a successor the predecessor's meter does not record and records it. An interrupt before the successor's first write lands leaves no local record, the create call's own window, as before.
@@ -34,7 +34,7 @@
 - none
 
 ## Next act
-Fix 2's remaining rulings (F2 and F3, F6), then the full check; then the landing at 0.4.1 (above main's, or the next minor if main has moved).
+Fix 2's remaining ruling (F6), then the full check; then the landing at 0.4.1 (above main's, or the next minor if main has moved).
 
 ## Exit
 closed: R1 to R4 and fix 1 (F1, F2, F4 to F6) built; the full check queued through the gate

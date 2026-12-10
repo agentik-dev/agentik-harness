@@ -545,7 +545,7 @@ class SessionSupervisor(object):
             ok, why = self.may_rotate(automatic=self.headless, meter=meter)
             if not ok:
                 self._term.err.write("agentik session: not switching to %s: %s; resume it with:" % (succ, why))
-                self._term.err.write("    %s" % self._attach_line(meter, succ))
+                self._term.err.write("    %s" % self._attach_line(meter, succ, self.env))
                 return rc if rc >= 0 else 0
             now_ts = self.clock()
             self.rotations.append(now_ts)
@@ -570,9 +570,10 @@ class SessionSupervisor(object):
             self.args = hop_args
 
     @staticmethod
-    def _attach_line(meter, succ):
+    def _attach_line(meter, succ, env=None):
+        from .conversations_client import successor_attach_command
         ws = (meter or {}).get("workspace") or os.getcwd()
-        return "cd %s && agy -r %s" % (shlex.quote(ws), succ)
+        return successor_attach_command(ws, succ, env=env)
 
 
 def _has_flag(args, name):

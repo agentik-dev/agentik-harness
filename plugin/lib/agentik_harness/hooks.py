@@ -40,9 +40,9 @@ from .band import (
 )
 from .conversations_client import (
     agy_resume_line,
-    attach_command,
     build_handover_prompt,
     ephemeral_handover_path,
+    successor_attach_command,
 )
 from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
@@ -363,24 +363,25 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
         % cmd
     )
     if mode == "interactive":
+        prompt = build_handover_prompt(
+            "interactive",
+            charter_path=charter,
+            handover_path=None if charter else ephemeral_handover_path(cid, env),
+            state_path=state_path,
+            predecessor_cid=cid,
+        )
+        # The paste line respawn prints, with `<repo>` and `<successor>` for the values it fills.
+        paste = "cd <repo> && %s" % agy_resume_line("<successor>", prompt)
         if is_interactive_wrapper(env):
             steps.append(
                 "Reply with one line telling the owner `Handover ready (<successor8>): type /exit "
                 "(or Ctrl+D twice) to switch this terminal tab in place to <successor>` alongside "
-                "the fallback `cd <repo> && agy -r <successor>` command it prints, and stop."
+                "the fallback attach line it prints, and stop. The fallback reads:\n    %s" % paste
             )
         else:
-            prompt = build_handover_prompt(
-                "interactive",
-                charter_path=charter,
-                handover_path=None if charter else ephemeral_handover_path(cid, env),
-                state_path=state_path,
-                predecessor_cid=cid,
-            )
             steps.append(
                 "Reply with the attach line it prints, which opens the successor with its "
-                "orient-and-park prompt, and stop. It reads:\n    cd <repo> && %s"
-                % agy_resume_line("<successor>", prompt)
+                "orient-and-park prompt, and stop. It reads:\n    %s" % paste
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
@@ -479,19 +480,17 @@ def _handover_callout(meter, workspace, env=None):
     succ = str(meter.get("successor_cid") or "")
     if succ:
         ws_target = meter.get("workspace") or workspace or "."
+        # `-i` stays until the wrapper has started the successor with it (initial_prompt_consumed).
+        paste = successor_attach_command(ws_target, succ, env=env)
         if is_interactive_wrapper(env):
             return (
                 "\n\n**Handover ready (`%s`)**: type `/exit` (or `Ctrl+D` twice) to switch this "
-                "terminal tab in place to `%s` (fallback: `cd %s && agy -r %s`)."
-                % (succ[:8], succ, shlex.quote(ws_target), succ)
+                "terminal tab in place to `%s` (fallback: `%s`)."
+                % (succ[:8], succ, paste)
             )
-        succ_meter = read_meter(succ, env=env) or {}
-        prompt = None
-        if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
-            prompt = str(succ_meter["initial_prompt"])
         return (
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
-            "%s\n```" % (succ, attach_command(ws_target, succ, prompt))
+            "%s\n```" % (succ, paste)
         )
     if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
         return (

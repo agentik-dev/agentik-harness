@@ -276,6 +276,32 @@ class ExecRunTest(HarnessBase):
         self.assertEqual(recs[-1]["state"], "failed")
         self.assertEqual(recs[-1]["exit_code"], 127)
 
+    def test_agy_refused_off_subscription_and_claude_auto_still_reach_api_lane(self):
+        self.make_stub("agy")
+        self.make_stub("agentik-agents")
+        for lane in ("api", "local"):
+            rc, _, err = self.run_cli("exec", "--host", "agy", "--lane", lane, "hi there")
+            self.assertEqual(rc, 2, lane)
+            self.assertIn("agy runs on the subscription lane only (cannot use --lane %s)" % lane, err)
+            fix = [ln for ln in err.splitlines() if "agentik harness exec" in ln]
+            self.assertEqual(len(fix), 1, err)
+            self.assertTrue(
+                fix[0].endswith("  agentik harness exec --host agy --lane subscription -- 'hi there'"),
+                fix[0],
+            )
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.read_run_records(), [])
+
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "api_ok"}):
+            for host in ("claude", "auto"):
+                rc_ok, _, err_ok = self.run_cli(
+                    "exec", "--host", host, "--lane", "api", "--cwd", self.repo, "--json", "--", "audit",
+                )
+                self.assertEqual(rc_ok, 0, err_ok)
+                self.assertNotIn("subscription lane only", err_ok)
+        self.assertEqual([c["bin"] for c in self.calls()], ["agentik-agents", "agentik-agents"])
+        self.assertEqual([r["host"] for r in self.read_run_records()], ["api", "api"])
+
     def test_script_from_cmd_extracts_scripts_and_ignores_login_shells(self):
         self.assertEqual(_script_from_cmd("/bin/bash scripts/nightly.sh"), "nightly.sh")
         self.assertEqual(_script_from_cmd("make -C repo check"), "make check")

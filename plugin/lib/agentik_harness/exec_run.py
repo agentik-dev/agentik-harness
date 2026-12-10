@@ -34,6 +34,9 @@ __all__ = [
 RUN_SCHEMA = "agentik.harness.run/1"
 EXEC_SCHEMA = "agentik.harness.exec/1"
 LANE_CHOICES = ("subscription", "api", "local")
+# Command-line clients with no api or local mode: --host <one> off the
+# subscription lane is refused, never run as another host.
+SUBSCRIPTION_ONLY_HOSTS = ("agy", "auggie")
 DEFAULT_API_PROFILE = "review"
 DEFAULT_API_BUDGET_USD = 1.0
 LABEL_MAX_CHARS = 48
@@ -605,10 +608,11 @@ def cmd_exec(args, out, err):
 
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     explicit_host = getattr(args, "host", None)
-    if lane != "subscription" and explicit_host == "auggie":
+    if lane != "subscription" and explicit_host in SUBSCRIPTION_ONLY_HOSTS:
         return _emit_refusal(
-            "auggie runs on the subscription lane only (cannot use --lane %s)" % lane,
-            remedy="agentik harness exec --host auggie --lane subscription -- %s" % _shell_word(prompt),
+            "%s runs on the subscription lane only (cannot use --lane %s)" % (explicit_host, lane),
+            remedy="agentik harness exec --host %s --lane subscription -- %s"
+            % (explicit_host, _shell_word(prompt)),
             as_json=as_json,
             out=out,
             err=err,

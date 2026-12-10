@@ -12,12 +12,15 @@
 - [x] the sitting's page written at open: this file; a small change (suite entry 17), no packet
 - [x] n15 filed and fixed: `spawn` on a service answer that is not an object
 - [x] n16 filed and fixed: a malformed `ANTIGRAVITY_LS_ADDRESS` gives a traceback
-- [ ] n12: the `help` form's refusal line
-- [ ] n1, n2, n7, n9, n13 read and left with a reason
+- [x] n12: the `help` form's refusal line
+- [x] n1, n2, n7, n9, n13 read and left with a reason
 - [ ] tests red at the pin and green; lint, doclint, hygiene clean; the full check queued through the gate after the last commit
 
 ## Handover
 - n15: `_create_answer_problem` is the one reading of a `CreateConversation` answer's shape, for spawn and respawn; under `--json` spawn now exits 2 on a non-object answer too, as the text form does (it printed the body and exited 0)
+- n12: a flag before `help <alias>` is refused with `agentik harness help <alias>` and `<flag> is not read before help <alias>`; the verb form is unchanged
+- left: n1 needs a design (no step-log format is recorded); n2 is in `plugin/lib/agentik_suite/`, outside this row's scope; n7 needs `auggie`, not on this Mac; n13's own fix is none, and `-- tasks x` still refuses exit 2 as at base
+- decide, owner: n9, whether `--host agy` and `--host claude` on `--lane api` refuse as auggie does (consumer: `exec`'s exit code; both run on the api lane today, `host: api`)
 
 ## Waits on the owner
 - none

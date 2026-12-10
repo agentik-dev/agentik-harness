@@ -1,4 +1,4 @@
-"""Row hw1-harness-wish: the wish list's small rows n4, n5, n8, n10 and n14.
+"""Row hw1-harness-wish: the wish list's small rows n4, n5, n8, n10, n11 and n14, and fix 1.
 
 Each test runs under the temporary HOME of `HarnessBase`; nothing reads or writes the live home.
 """
@@ -18,14 +18,29 @@ from tests.test_harness import HarnessBase
 class SyncAgentsErrorTest(HarnessBase):
     """n5: an `AGENTS.md` action with status `error` fails `sync --check`."""
 
-    def test_agents_error_fails_check(self):
+    def error_tree(self):
         self.write(os.path.join(self.repo, "DECISIONS.md"), "# Decisions\n")
         self.write(os.path.join(self.repo, "CLAUDE.md"), "# A contract with no generated block\n")
+
+    def test_agents_error_fails_check(self):
+        self.error_tree()
         self.run_cli("sync", "--host", "auggie", self.repo)
         rc, out, _ = self.run_cli("sync", "--host", "auggie", "--check", "--json", self.repo)
         states = {os.path.basename(a["target"]): a["status"] for a in json.loads(out)["actions"]}
         self.assertEqual(states["AGENTS.md"], "error", out)
         self.assertEqual(rc, 1, out)
+
+    def test_json_exits_as_text(self):
+        """Review 1 F2: `sync` and `sync --json` exit alike, with an `error` action and without."""
+        self.error_tree()
+        rc_text, _, _ = self.run_cli("sync", "--host", "auggie", self.repo)
+        rc_json, out, _ = self.run_cli("sync", "--host", "auggie", "--json", self.repo)
+        self.assertIn("error", [a["status"] for a in json.loads(out)["actions"]])
+        self.assertEqual((rc_text, rc_json), (1, 1))
+        os.remove(os.path.join(self.repo, "CLAUDE.md"))
+        rc_text, _, _ = self.run_cli("sync", "--host", "auggie", self.repo)
+        rc_json, _, _ = self.run_cli("sync", "--host", "auggie", "--json", self.repo)
+        self.assertEqual((rc_text, rc_json), (0, 0))
 
 
 class AuggieCommandBodiesTest(HarnessBase):
@@ -61,13 +76,71 @@ class ExecFixNewlineTest(HarnessBase):
         self.assertIn("-- $'a\\nb'", err)
 
     def test_shell_word_round_trips(self):
-        for prompt in ("a\nb", "it's\ta\\n", "plain words", "-x"):
+        prompts = ("a\nb", "it's\ta\\n", "plain words", "-x", "aéb", "a\x85b9", "a b",
+                   "a b", "a​b", "a‮b", "a\x01b")
+        for prompt in prompts:
             word = exec_run._shell_word(prompt)
-            self.assertNotIn("\n", word)
+            for ch in ("\n", "\x85", " ", " ", "​", "‮", "\x01"):
+                self.assertNotIn(ch, word)
             got = subprocess.run(["/bin/bash", "-c", "printf %s " + word],
                                  stdout=subprocess.PIPE, check=True).stdout.decode("utf-8")
             self.assertEqual(got, prompt)
         self.assertEqual(exec_run._shell_word("a b"), "'a b'")
+        self.assertEqual(exec_run._shell_word("aéb"), "'aéb'")
+
+
+class ExecFixSeparatorTest(HarnessBase):
+    """Review 1 F1: U+0085, U+2028 and U+2029 reach the `fix` line and the JSON remedy escaped."""
+
+    CASES = (("\x85", "\\xc2\\x85"), (" ", "\\xe2\\x80\\xa8"), (" ", "\\xe2\\x80\\xa9"))
+
+    def run_case(self, ch, escaped, *extra):
+        argv = ("exec", "--host", "auggie", "--lane", "local") + extra + ("--", "a%sb" % ch)
+        rc, out, err = self.run_cli(*argv)
+        self.assertEqual(rc, 2, err)
+        return "-- $'a%sb'" % escaped, out, err
+
+    def test_next_line_u0085(self):
+        want, _, err = self.run_case(*self.CASES[0])
+        self.assertIn(want, err)
+
+    def test_line_separator_u2028(self):
+        want, _, err = self.run_case(*self.CASES[1])
+        self.assertIn(want, err)
+
+    def test_paragraph_separator_u2029(self):
+        want, _, err = self.run_case(*self.CASES[2])
+        self.assertIn(want, err)
+
+    def test_json_remedy_keeps_each(self):
+        for ch, escaped in self.CASES:
+            want, out, _ = self.run_case(ch, escaped, "--json")
+            self.assertTrue(json.loads(out)["remedy"].endswith(want), out)
+
+
+class AliasJsonRefusalTest(HarnessBase):
+    """n11: the alias refusal under `--json` is an `agentik.usage/1` object on stdout."""
+
+    def run_main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        env = {"HOME": self.home, "NO_COLOR": "1", "PATH": "/usr/bin:/bin"}
+        rc = harness_cli.main(list(argv), out=out, err=err, env=env)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_json_before_verb(self):
+        rc, out, _ = self.run_main("--json", "tasks", "x")
+        self.assertEqual(rc, 2)
+        doc = json.loads(out)
+        self.assertEqual(doc["schema"], "agentik.usage/1")
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["error"]["code"], "usage")
+        self.assertEqual(doc["error"]["remedy"], "agentik harness tasks --json x")
+        self.assertIn("--json goes after tasks", doc["error"]["message"])
+
+    def test_text_refusal_unchanged(self):
+        rc, out, err = self.run_main("--plain", "tasks", "x")
+        self.assertEqual((rc, out), (2, ""))
+        self.assertIn("--plain goes after tasks", err)
 
 
 class AliasRefusalQuoteTest(HarnessBase):

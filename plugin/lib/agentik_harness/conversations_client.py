@@ -98,17 +98,18 @@ def call_conversation_service(method, payload, env=None, timeout=10):
         return None, "ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset"
     url = "http://%s/product.v1.ConversationService/%s" % (addr, method)
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf,
-        },
-    )
     try:
+        # row hw2 n16: built inside the `try`, so a malformed address (`[::1`) is a reason
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": csrf,
+            },
+        )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             return (json.loads(raw) if raw.strip() else {}), None
@@ -253,7 +254,8 @@ def infer_project_and_env(env=None, project_id=None, environment_id=None, dry_ru
                 "GetConversation", {"conversationId": cid}, env=env
             )
             if not err and isinstance(cur, dict):
-                meta = cur.get("metadata") or {}
+                meta = cur.get("metadata")
+                meta = meta if isinstance(meta, dict) else {}  # row hw2 n15: a shape, not a crash
                 pid = meta.get("projectId") or None
                 if not eid:
                     eid = meta.get("environmentId") or None
@@ -364,6 +366,17 @@ def _claude_observer_status(env=None):
     return None
 
 
+def _create_answer_problem(res):
+    """The reason a `CreateConversation` answer of `200` has the wrong shape, else None."""
+    if res is not None and not isinstance(res, dict):
+        return "CreateConversation returned an unexpected answer (a JSON %s)" % type(res).__name__
+    conversation = res.get("conversation") if isinstance(res, dict) else None
+    if conversation is not None and not isinstance(conversation, dict):
+        return "CreateConversation returned an unexpected answer (conversation is a JSON %s)" % (
+            type(conversation).__name__)
+    return None
+
+
 def cmd_spawn(args, out, err):
     sources = [
         bool(args.prompt is not None),
@@ -397,6 +410,8 @@ def cmd_spawn(args, out, err):
         tags=args.tags,
         dry_run=args.dry_run,
     )
+    if not failure and not args.dry_run:
+        failure = _create_answer_problem(res)  # row hw2 n15: a reason, as respawn gives
     if failure:
         err.write("spawn: %s\n" % failure)
         return 2
@@ -405,7 +420,8 @@ def cmd_spawn(args, out, err):
     else:
         conv = (res or {}).get("conversation") or {}
         cid = conv.get("id", "unknown")
-        ctitle = (conv.get("annotations") or {}).get("title") or args.title or ""
+        notes = conv.get("annotations")
+        ctitle = (notes if isinstance(notes, dict) else {}).get("title") or args.title or ""
         out.write("spawn: started conversation %s (%s)\n" % (cid, ctitle))
         out.write("attach: agy -r %s\n" % cid)
         out.write("link: conversation://%s\n" % cid)
@@ -711,11 +727,7 @@ def cmd_respawn(args, out, err):
     if not failure:
         new_cid = str((conversation or {}).get("id") or "")
         # A 200 of the wrong shape is a failure with a reason, never an AttributeError.
-        if res is not None and not isinstance(res, dict):
-            failure = "CreateConversation returned an unexpected answer (a JSON %s)" % type(res).__name__
-        elif isinstance(res, dict) and res.get("conversation") is not None and conversation is None:
-            failure = "CreateConversation returned an unexpected answer (conversation is a JSON %s)" % (
-                type(res["conversation"]).__name__)
+        failure = _create_answer_problem(res)
     if not failure and new_cid and not valid_conversation_id(new_cid):
         failure = "CreateConversation returned an unsafe conversation id %r" % new_cid[:80]
         new_cid = ""

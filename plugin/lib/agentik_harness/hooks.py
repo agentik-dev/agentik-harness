@@ -38,6 +38,12 @@ from .band import (
     transcript_parent_cid,
     valid_conversation_id,
 )
+from .conversations_client import (
+    agy_resume_line,
+    build_handover_prompt,
+    ephemeral_handover_path,
+    successor_attach_command,
+)
 from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
 from .statusline import render_statusline
@@ -220,12 +226,32 @@ def _is_child_conversation(cid, payload, meter, env=None):
     return False, None
 
 
+_FALSE_WORDS = ("false", "no", "off", "0")
+
+
+def _handover_opted_out(ctx_cfg, key):
+    """True only when `context.<key>` is false, no, off or 0, in any case.
+
+    A missing or `None` key and any other value read as true. Both
+    `auto_handover_interactive` and `auto_handover_unattended` are read here.
+    """
+    val = (ctx_cfg or {}).get(key)
+    if val is None:
+        return False
+    return str(val).strip().lower() in _FALSE_WORDS
+
+
+def _interactive_opted_out(ctx_cfg):
+    """True only when `context.auto_handover_interactive` is false, no, off or 0, in any case."""
+    return _handover_opted_out(ctx_cfg, "auto_handover_interactive")
+
+
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     """Apply the `Stop` handover predicates; return `(fire, why)`.
 
     `why` names the first failing predicate (`child-worker`, `below-respawn`,
     `termination`, `not-idle`, `continuation`, `latched`, `swarm-active`,
-    `opt-out`, `bare-interactive`) or, when
+    `opt-out`) or, when
     `fire` is true, the trigger: `respawn`, `wave-boundary` for a `/swarm`
     coordinator whose roster is closed (or whose new wave was refused) past the wave
     cutoff, or `drain-cap` when live workers have outlasted the drain ceiling.
@@ -261,14 +287,12 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     if swarm_active and not past_drain:
         return False, "swarm-active"
     mode = _session_mode(env, meter)
-    if mode == "unattended" and not ctx_cfg.get("auto_handover_unattended", True):
+    if mode == "unattended" and _handover_opted_out(ctx_cfg, "auto_handover_unattended"):
         return False, "opt-out"
-    if mode == "interactive":
-        if "auto_handover_interactive" in ctx_cfg and ctx_cfg.get("auto_handover_interactive") is not None:
-            if not ctx_cfg.get("auto_handover_interactive"):
-                return False, "opt-out"
-        elif not is_interactive_wrapper(env):
-            return False, "bare-interactive"
+    # Every interactive tab hands over (design/46 4.1a); the wrapper only changes the /exit text
+    # and the paste line. A missing or None key reads as true; only an explicit false opts out.
+    if mode == "interactive" and _interactive_opted_out(ctx_cfg):
+        return False, "opt-out"
     if past_drain:
         return True, "drain-cap"
     return True, ("respawn" if at_respawn else "wave-boundary")
@@ -345,15 +369,25 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
         % cmd
     )
     if mode == "interactive":
+        prompt = build_handover_prompt(
+            "interactive",
+            charter_path=charter,
+            handover_path=None if charter else ephemeral_handover_path(cid, env),
+            state_path=state_path,
+            predecessor_cid=cid,
+        )
+        # The paste line respawn prints, with `<repo>` and `<successor>` for the values it fills.
+        paste = "cd <repo> && %s" % agy_resume_line("<successor>", prompt)
         if is_interactive_wrapper(env):
             steps.append(
                 "Reply with one line telling the owner `Handover ready (<successor8>): type /exit "
                 "(or Ctrl+D twice) to switch this terminal tab in place to <successor>` alongside "
-                "the fallback `cd <repo> && agy -r <successor>` command it prints, and stop."
+                "the fallback attach line it prints, and stop. The fallback reads:\n    %s" % paste
             )
         else:
             steps.append(
-                "Reply with the attach line it prints (`cd <repo> && agy -r <successor>`) and stop."
+                "Reply with the attach line it prints, which opens the successor with its "
+                "orient-and-park prompt, and stop. It reads:\n    %s" % paste
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
@@ -452,15 +486,17 @@ def _handover_callout(meter, workspace, env=None):
     succ = str(meter.get("successor_cid") or "")
     if succ:
         ws_target = meter.get("workspace") or workspace or "."
+        # `-i` stays until the wrapper has started the successor with it (initial_prompt_consumed).
+        paste = successor_attach_command(ws_target, succ, env=env)
         if is_interactive_wrapper(env):
             return (
                 "\n\n**Handover ready (`%s`)**: type `/exit` (or `Ctrl+D` twice) to switch this "
-                "terminal tab in place to `%s` (fallback: `cd %s && agy -r %s`)."
-                % (succ[:8], succ, shlex.quote(ws_target), succ)
+                "terminal tab in place to `%s` (fallback: `%s`)."
+                % (succ[:8], succ, paste)
             )
         return (
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
-            "cd %s && agy -r %s\n```" % (succ, shlex.quote(ws_target), succ)
+            "%s\n```" % (succ, paste)
         )
     if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
         return (
@@ -634,15 +670,13 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
-        bare_interactive = (
+        opted_out = (
             _session_mode(env, ctx_info) == "interactive"
-            and not is_interactive_wrapper(env)
-            and not resolve_handover_target(cwd, ctx_info)
-            and not ctx_cfg.get("auto_handover_interactive")
+            and _interactive_opted_out(ctx_cfg)
         )
         tok_k = int(round(ctx_info.get("estimated_tokens", 0) / 1000.0))
         ceil_k = int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0))
-        if bare_interactive:
+        if opted_out:
             callout += (
                 "\n\nAt %dk ceiling: finish current step, then run 'agentik harness respawn "
                 "--ephemeral' or start a fresh 'agentik harness session'." % ceil_k
@@ -651,8 +685,9 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 "Agentik context meter reached RESPAWN (%dk/%dk tokens). Do not compact: bring the "
                 "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
                 "handover, then run `agentik harness respawn --charter <charter.md>` or "
-                "`agentik harness respawn --ephemeral`; automatic Stop handover is off in bare "
-                "interactive tabs, so run respawn yourself when ready." % (tok_k, ceil_k)
+                "`agentik harness respawn --ephemeral`; automatic Stop handover is off here "
+                "(`context.auto_handover_interactive: false`), so run respawn yourself when ready."
+                % (tok_k, ceil_k)
             )
         else:
             notices.append(

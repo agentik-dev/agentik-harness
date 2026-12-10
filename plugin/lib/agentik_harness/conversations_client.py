@@ -1,5 +1,6 @@
 """Antigravity `ConversationService` client, session spawn, charter respawn, and unified status."""
 
+import http.client
 import json
 import os
 import re
@@ -80,6 +81,14 @@ _CHARTER_MODE_RE = re.compile(
 )
 
 
+def _exc_text(exc):
+    """An exception's message, or its class name where the message says nothing (`''`)."""
+    text = str(exc)
+    if text.strip() in ("", "''", '""'):
+        return type(exc).__name__
+    return text
+
+
 def call_conversation_service(method, payload, env=None, timeout=10):
     """POST `payload` to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<method>`."""
     env = os.environ if env is None else env
@@ -104,10 +113,13 @@ def call_conversation_service(method, payload, env=None, timeout=10):
             raw = resp.read().decode("utf-8", errors="replace")
             return (json.loads(raw) if raw.strip() else {}), None
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except (OSError, ValueError, http.client.HTTPException):
+            body = ""  # an unreadable error body is still the HTTP failure, never a traceback
         return None, "HTTP %d: %s" % (exc.code, body)
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return None, _exc_text(exc)
 
 
 def list_conversations(page_size=20, env=None, timeout=10):
@@ -422,17 +434,76 @@ def _respawn_repo(args, meter, env, charter=None):
     return "."
 
 
-def _attach_command(repo, cid, initial_prompt=None):
-    cmd = "cd %s && agy -r %s" % (shlex.quote(repo), cid)
+def agy_resume_line(cid, initial_prompt=None):
+    """`agy -r <cid>`, with `-i <prompt>` for an interactive successor not yet started."""
+    cmd = "agy -r %s" % cid
     if initial_prompt:
         cmd += " -i %s" % shlex.quote(initial_prompt)
     return cmd
 
 
-def _fallback_command(repo, source_path):
-    return "cd %s && agy -i %s" % (
-        shlex.quote(repo), shlex.quote("Read %s and continue" % source_path)
-    )
+def attach_command(repo, cid, initial_prompt=None):
+    """The paste line: respawn's stdout and JSON, the Stop step and the banner all use it."""
+    return "cd %s && %s" % (shlex.quote(repo), agy_resume_line(cid, initial_prompt))
+
+
+_attach_command = attach_command
+
+
+def successor_attach_command(repo, succ, env=None):
+    """The paste line for a recorded successor, from its meter.
+
+    It carries `-i <initial_prompt>` until the wrapper has started the successor with it
+    (`initial_prompt_consumed`). The refusal, the Stop step, both banners and the wrapper's
+    own refusal all print this line.
+    """
+    succ_meter = read_meter(succ, env=env) if valid_conversation_id(succ) else None
+    succ_meter = succ_meter if isinstance(succ_meter, dict) else {}
+    prompt = None
+    if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
+        prompt = str(succ_meter["initial_prompt"])
+    return attach_command(repo, succ, prompt)
+
+
+def _unrecorded_successor(cid, env):
+    """A successor whose meter names `cid` as its predecessor while `cid`'s meter does not.
+
+    A respawn writes the successor's meter before the predecessor's, so an interrupt between
+    the two leaves this state; the newest such successor is returned, else "".
+    """
+    root = os.path.join(state_dir(env), "sessions")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return ""
+    best = (None, "")
+    for name in names:
+        if name == cid or not valid_conversation_id(name):
+            continue
+        mpath = os.path.join(root, name, "meter.json")
+        try:
+            with open(mpath, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            mtime = os.path.getmtime(mpath)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("predecessor_cid") == cid:
+            if best[0] is None or mtime > best[0]:
+                best = (mtime, name)
+    return best[1]
+
+
+def _fallback_command(repo, mode, source_path, prompt=None):
+    """The line that starts a successor by hand when the conversation service is out.
+
+    Interactive: the orient-and-park prompt, so a fresh tab never starts unasked work.
+    Unattended: `Read <path> and continue`.
+    """
+    if mode == "interactive" and prompt:
+        text = prompt
+    else:
+        text = "Read %s and continue" % source_path
+    return "cd %s && agy -i %s" % (shlex.quote(repo), shlex.quote(text))
 
 
 def _emit_json(out, doc):
@@ -504,12 +575,28 @@ def cmd_respawn(args, out, err):
     force = bool(getattr(args, "force", False))
     prior_succ = str((meter or {}).get("successor_cid") or "")
     repo = _respawn_repo(args, meter, env, charter=charter)
+    if (cid and not prior_succ and not force and not args.dry_run
+            and str((meter or {}).get("handover_state") or "none") != "completed"):
+        # An interrupt after the successor's meter and before the predecessor's: record it now.
+        prior_succ = _unrecorded_successor(cid, env)
+        if prior_succ:
+            succ_meter = read_meter(prior_succ, env=env) or {}
+            patch_meter(cid, {
+                "handover_state": "completed",
+                "successor_cid": prior_succ,
+                "successor_attached_at": None,
+                "handover_path": succ_meter.get("handover_path"),
+                "handover_mode": succ_meter.get("session_mode"),
+                "handed_over_at": round(time.time(), 3),
+                "fallback_command": None,
+                "handover_error": None,
+            }, env=env)
     if prior_succ and not force:
         err.write(
             "respawn: %s already handed over to %s; attach to it, or pass --force to start "
             "another successor:\n" % (cid, prior_succ)
         )
-        err.write("    %s\n" % _attach_command(repo, prior_succ))
+        err.write("    %s\n" % successor_attach_command(repo, prior_succ, env=env))
         return 2
 
     warnings = validate_handover(handover_path) if (handover_path and os.path.isfile(handover_path)) else []
@@ -617,13 +704,24 @@ def cmd_respawn(args, out, err):
         _emit_json(out, doc)
         return 0
 
-    new_cid = str((((res or {}).get("conversation") or {}).get("id")) or "") if not failure else ""
+    conversation = res.get("conversation") if isinstance(res, dict) else None
+    if not isinstance(conversation, dict):
+        conversation = None
+    new_cid = ""
+    if not failure:
+        new_cid = str((conversation or {}).get("id") or "")
+        # A 200 of the wrong shape is a failure with a reason, never an AttributeError.
+        if res is not None and not isinstance(res, dict):
+            failure = "CreateConversation returned an unexpected answer (a JSON %s)" % type(res).__name__
+        elif isinstance(res, dict) and res.get("conversation") is not None and conversation is None:
+            failure = "CreateConversation returned an unexpected answer (conversation is a JSON %s)" % (
+                type(res["conversation"]).__name__)
     if not failure and new_cid and not valid_conversation_id(new_cid):
         failure = "CreateConversation returned an unsafe conversation id %r" % new_cid[:80]
         new_cid = ""
     if failure or not new_cid:
         why = failure or "CreateConversation returned no conversation id"
-        fallback = _fallback_command(repo, source_path)
+        fallback = _fallback_command(repo, mode, source_path, prompt_text)
         if cid:
             patch_meter(cid, {
                 "handover_state": "written_unspawned",
@@ -643,24 +741,9 @@ def cmd_respawn(args, out, err):
             out.write("start the successor yourself:\n    %s\n" % fallback)
         return 2
 
-    pred_note = None
-    if pred_update:
-        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
-        if upd_err:
-            pred_note = "could not tag %s handed-over: %s" % (cid, upd_err)
-            warnings.append(pred_note)
-    now = round(time.time(), 3)
-    if cid:
-        patch_meter(cid, {
-            "handover_state": "completed",
-            "successor_cid": new_cid,
-            "successor_attached_at": None,
-            "handover_path": source_path,
-            "handover_mode": mode,
-            "handed_over_at": now,
-            "fallback_command": None,
-            "handover_error": None,
-        }, env=env)
+    # Order (fix 2): the successor's meter and initial-prompt.txt, then the predecessor's
+    # meter, then the tag call. An interrupt before the tag leaves a successor that a retry
+    # finds (`_unrecorded_successor`) and opens with its orient-and-park prompt.
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
     new_meter_fields = {
         "predecessor_cid": cid,
@@ -680,17 +763,30 @@ def cmd_respawn(args, out, err):
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(prompt_text)
         os.chmod(ip_path, 0o600)
+    now = round(time.time(), 3)
+    if cid:
+        patch_meter(cid, {
+            "handover_state": "completed",
+            "successor_cid": new_cid,
+            "successor_attached_at": None,
+            "handover_path": source_path,
+            "handover_mode": mode,
+            "handed_over_at": now,
+            "fallback_command": None,
+            "handover_error": None,
+        }, env=env)
+    if pred_update:
+        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
+        if upd_err:
+            warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
 
-    attach_prompt = (
-        "Read %s and orient (3-line summary, wait for instruction)." % source_path
-        if mode == "interactive"
-        else None
-    )
+    # The paste line's -i is the very orient-and-park prompt the successor's meter holds.
+    attach_prompt = prompt_text if mode == "interactive" else None
     attach = _attach_command(repo, new_cid, initial_prompt=attach_prompt)
     if args.json:
         doc = dict(plan)
         doc.update({"ok": True, "successor_cid": new_cid, "handover_state": "completed",
-                    "attach_command": attach, "conversation": (res or {}).get("conversation")})
+                    "attach_command": attach, "conversation": conversation})
         _emit_json(out, doc)
         return 0
     out.write("respawn: started %s successor %s (%s)\n" % (mode, new_cid, title))

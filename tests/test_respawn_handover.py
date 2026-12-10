@@ -28,6 +28,57 @@ HANDOVER_TEXT = (
 )
 
 
+class FakeResp(object):
+    """A urlopen answer whose read() returns `body` or raises `read_exc`."""
+
+    def __init__(self, body=b"", read_exc=None):
+        self.body = body
+        self.read_exc = read_exc
+
+    def read(self):
+        if self.read_exc:
+            raise self.read_exc
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def bad_body_http_error(code, body_exc):
+    """An HTTPError whose error body cannot be read."""
+    import io
+    import urllib.error
+
+    class BadBody(urllib.error.HTTPError):
+        def read(self, *a):
+            raise body_exc
+
+    return BadBody("u", code, "x", {}, io.BytesIO(b""))
+
+
+def fake_urlopen(create, update=None):
+    """`create`/`update`: callables returning a FakeResp or raising."""
+    def fake(req, timeout=10):
+        url = req.full_url
+        if url.endswith("/GetConversation"):
+            return FakeResp(b'{"metadata": {"projectId": "p"}}')
+        if url.endswith("/CreateConversation"):
+            return create()
+        if url.endswith("/UpdateConversation"):
+            return update() if update else FakeResp(b'{"conversation": {"id": "x"}}')
+        return FakeResp(b"{}")
+    return fake
+
+
+def raiser(exc):
+    def f():
+        raise exc
+    return f
+
+
 class FakeLS(object):
     """Records ConversationService calls and answers like a live language server."""
 
@@ -182,11 +233,6 @@ class RespawnHandoverTest(HarnessBase):
             rc, out, err = self.run_cli("respawn", "--ephemeral")
         self.assertEqual(rc, 0, err)
         self.assertIn("respawn: started interactive successor %s" % SUCC, out)
-        expected_orient = "Read %s and orient (3-line summary, wait for instruction)." % path
-        self.assertIn(
-            "\n    cd %s && agy -r %s -i %s\n" % (self.repo, SUCC, shlex.quote(expected_orient)),
-            out,
-        )
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
         create = fake.by_method("CreateConversation")[0]
@@ -219,6 +265,27 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
         with open(ip_path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), succ["initial_prompt"])
+        # R1: the paste line's -i is exactly the successor's orient-and-park prompt
+        expected = "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(succ["initial_prompt"]))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", succ["initial_prompt"])
+        self.assertIn(shlex.quote(succ["initial_prompt"]), out)
+        self.assertNotIn("and orient (3-line summary", out)
+
+    def test_ephemeral_interactive_json_attach_command_carries_initial_prompt(self):
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS()):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        prompt = read_meter(SUCC)["initial_prompt"]
+        self.assertEqual(doc["initial_prompt"], prompt)
+        self.assertEqual(
+            doc["attach_command"],
+            "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(prompt)),
+        )
+        self.assertIn("Make zero file edits and start zero helpers.", doc["attach_command"])
 
     def test_unattended_charter_live_archives_and_reports_json(self):
         self.live_env()
@@ -262,12 +329,71 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("ConversationService unavailable", err)
         self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
         self.assertIn("start the successor yourself:\n    cd ", out)
-        self.assertIn("agy -i 'Read %s and continue'" % path, out)
+        # R2(a): an interactive fallback orients and parks; it never invites unasked work
+        prompt = cc.build_handover_prompt("interactive", handover_path=path, predecessor_cid=PRED)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote(prompt))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", out)
+        self.assertNotIn("and continue", out)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
         self.assertEqual(meter["handover_path"], path)
+        self.assertEqual(meter["handover_mode"], "interactive")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertIn("ANTIGRAVITY_LS_ADDRESS", meter["handover_error"])
         self.assertNotIn("successor_cid", meter)
-        self.assertIn("agy -i", meter["fallback_command"])
+
+    def test_unattended_fallback_keeps_read_and_continue(self):
+        # R2(b)
+        self.live_env()
+        charter = os.path.abspath(self.charter)
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(fail_create="HTTP 403: sandbox")):
+            rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended")
+        self.assertEqual(rc, 2)
+        self.assertIn("ConversationService unavailable (HTTP 403: sandbox)", err)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote("Read %s and continue" % charter))
+        self.assertIn("\n    %s\n" % expected, out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertEqual(meter["handover_mode"], "unattended")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertNotIn("successor_cid", meter)
+
+    def test_create_with_no_conversation_id_is_written_unspawned(self):
+        # R2(c)
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid="")):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("CreateConversation returned no conversation id", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertIn("Make zero file edits", meter["fallback_command"])
+        self.assertNotIn("successor_cid", meter)
+
+    def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
+        # R2(d)
+        import http.client
+        self.live_env()
+        self.write_handover()
+        boom = mock.Mock(side_effect=http.client.BadStatusLine("garbage"))
+        with mock.patch("urllib.request.urlopen", boom):
+            res, why = cc.call_conversation_service("CreateConversation", {})
+            self.assertIsNone(res)
+            self.assertIsInstance(why, str)
+            self.assertTrue(why)
+            for exc in (http.client.IncompleteRead(b"x"), http.client.RemoteDisconnected("gone")):
+                boom.side_effect = exc
+                self.assertIsNone(cc.call_conversation_service("CreateConversation", {})[0])
+            boom.side_effect = http.client.BadStatusLine("garbage")
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("ConversationService unavailable", err)
+        self.assertNotIn("Traceback", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertNotIn("successor_cid", meter)
 
     def test_http_refusal_fallback_json_and_retry_clears_error(self):
         self.live_env()
@@ -286,6 +412,121 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(meter["handover_state"], "completed")
         self.assertNotIn("fallback_command", meter)
         self.assertNotIn("handover_error", meter)
+
+    def test_unreadable_http_error_body_is_a_failure_not_a_traceback(self):
+        # F1: the error body's read may raise; the create's failure is still written_unspawned
+        import http.client
+        import socket
+        for body_exc in (http.client.IncompleteRead(b"par"), OSError("reset"), socket.timeout("timed out")):
+            with self.subTest(exc=type(body_exc).__name__):
+                with mock.patch("urllib.request.urlopen", fake_urlopen(raiser(bad_body_http_error(403, body_exc)))):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env={
+                        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"})
+                    self.assertIsNone(res)
+                    self.assertTrue(why.startswith("HTTP 403"), why)
+                    for cid in ("conv-f1-a", "conv-f1-b"):
+                        self.live_env(cid)
+                        self.write_handover(cid)
+                    self.live_env("conv-f1-a")
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn("ConversationService unavailable (HTTP 403", err)
+                    meter = read_meter("conv-f1-a")
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertTrue(meter["handover_error"])
+                    self.live_env("conv-f1-b")
+                    rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended", "--json")
+                    self.assertEqual(rc, 2, err)
+                    self.assertEqual(json.loads(out)["handover_state"], "written_unspawned")
+                patch_meter("conv-f1-a", {"handover_state": "none"})
+                patch_meter("conv-f1-b", {"handover_state": "none"})
+
+    def test_failed_update_with_unreadable_body_keeps_the_successor_recorded(self):
+        # F1: the create succeeded; a later failing call never loses the successor
+        import http.client
+        self.live_env()
+        self.write_handover()
+        ok = lambda: FakeResp(json.dumps({"conversation": {"id": SUCC}}).encode())
+        upd = raiser(bad_body_http_error(500, http.client.IncompleteRead(b"par")))
+        with mock.patch("urllib.request.urlopen", fake_urlopen(ok, upd)):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("could not tag %s handed-over: HTTP 500" % PRED, err)
+        pred = read_meter(PRED)
+        self.assertEqual(pred["handover_state"], "completed")
+        self.assertEqual(pred["successor_cid"], SUCC)
+        self.assertEqual(read_meter(SUCC)["predecessor_cid"], PRED)
+        fake = FakeLS(new_cid="succ-other-0000-4000-8000-000000000003")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral")
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(fake.by_method("CreateConversation"), [])
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    def test_successor_is_recorded_before_the_predecessor_tag_call(self):
+        # F1: an unexpected exception in the tag call cannot lose the successor
+        self.live_env()
+        self.write_handover()
+        seen = {}
+
+        def fake(method, payload, env=None, timeout=10):
+            if method == "UpdateConversation":
+                seen["succ_at_update"] = read_meter(PRED).get("successor_cid")
+                return None, "HTTP 500: later"
+            return FakeLS()(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(seen["succ_at_update"], SUCC)
+
+    def test_create_answer_of_the_wrong_shape_is_written_unspawned(self):
+        # F2: a 200 that is not an object, or has no usable conversation id
+        bodies = [b"[1]", b'"abc"', b"7", b"null", b'{"conversation": "abc"}', b'{"conversation": [1]}',
+                  b'{"conversation": {}}', b'{"conversation": {"id": null}}', b"{}"]
+        for idx, body in enumerate(bodies):
+            for extra in ((), ("--json",)):
+                with self.subTest(body=body, extra=extra):
+                    cid = "conv-f2-%d-%d" % (idx, len(extra))
+                    self.live_env(cid)
+                    self.write_handover(cid)
+                    with mock.patch("urllib.request.urlopen", fake_urlopen(lambda: FakeResp(body))):
+                        rc, out, err = self.run_cli("respawn", "--ephemeral", *extra)
+                    self.assertEqual(rc, 2, err)
+                    self.assertNotIn("Traceback", err)
+                    meter = read_meter(cid)
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertIn("CreateConversation returned", meter["handover_error"])
+                    self.assertNotIn("successor_cid", meter)
+                    if extra:
+                        self.assertFalse(json.loads(out)["ok"])
+
+    def test_error_text_is_never_empty(self):
+        # F6: an exception whose str is empty or '' gives its class name
+        import http.client
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"}
+        cases = [
+            (http.client.BadStatusLine(""), "BadStatusLine"),
+            (http.client.RemoteDisconnected(""), "RemoteDisconnected"),
+            (OSError(), "OSError"),
+            (ValueError(""), "ValueError"),
+        ]
+        for exc, name in cases:
+            with self.subTest(exc=name):
+                with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=exc)):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env=env)
+                self.assertIsNone(res)
+                self.assertIn(name, why)
+                self.assertNotIn(why.strip(), ("", "''", '""'))
+        self.live_env()
+        self.write_handover()
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=http.client.BadStatusLine(""))):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("BadStatusLine", read_meter(PRED)["handover_error"])
+        # a message that says something is kept as it is
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=OSError("Connection refused"))):
+            self.assertEqual(cc.call_conversation_service("X", {}, env=env), (None, "Connection refused"))
 
     def test_second_respawn_refuses_without_force(self):
         self.live_env()
@@ -515,3 +756,59 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(rc2, 0, err2)
         self.assertEqual(len(fake.by_method("CreateConversation")), 1)
         self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    # fix 2 F1: an interrupt anywhere before the tag call leaves a successor opened with its prompt
+
+    def _respawn_interrupted_at(self, step, pred, succ):
+        """Run `respawn --ephemeral`, raising KeyboardInterrupt when `step` is reached."""
+        real_patch = cc.patch_meter
+        real_open = os.open
+        ls = FakeLS(new_cid=succ)
+
+        def patch(cid, updates, env=None, create=True):
+            if step == "succ-meter-landed" and cid == succ:
+                real_patch(cid, updates, env=env, create=create)
+                raise KeyboardInterrupt()
+            if step == "pred-meter" and cid == pred and "successor_cid" in (updates or {}):
+                raise KeyboardInterrupt()
+            return real_patch(cid, updates, env=env, create=create)
+
+        def opener(path, *a, **kw):
+            if step == "initial-prompt" and str(path).endswith("initial-prompt.txt"):
+                raise KeyboardInterrupt()
+            return real_open(path, *a, **kw)
+
+        def service(method, payload, env=None, timeout=10):
+            if step == "tag" and method == "UpdateConversation":
+                raise KeyboardInterrupt()
+            return ls(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "patch_meter", patch), \
+                mock.patch.object(cc, "call_conversation_service", service), \
+                mock.patch("os.open", opener):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("respawn", "--ephemeral")
+        return ls
+
+    def test_an_interrupt_before_the_tag_leaves_a_successor_opened_with_its_prompt(self):
+        from agentik_harness import hooks
+        for step in ("succ-meter-landed", "initial-prompt", "pred-meter", "tag"):
+            with self.subTest(step=step):
+                pred, succ = "pred-f1-%s" % step, "succ-f1-%s" % step
+                self.live_env(pred)
+                self.write_handover(pred)
+                first = self._respawn_interrupted_at(step, pred, succ)
+                self.assertEqual(len(first.by_method("CreateConversation")), 1)
+                prompt = (read_meter(succ) or {}).get("initial_prompt")
+                self.assertTrue(prompt, "the successor's meter holds no initial_prompt")
+                self.assertIn("Make zero file edits and start zero helpers.", prompt)
+                retry = FakeLS(new_cid="succ-f1-second")
+                with mock.patch.object(cc, "call_conversation_service", retry):
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                self.assertEqual(rc, 2, err)
+                self.assertEqual(retry.by_method("CreateConversation"), [])
+                banner = hooks._handover_callout(read_meter(pred) or {}, self.repo)
+                expected = cc.agy_resume_line(succ, prompt)
+                for name, text in (("retry", out + err), ("banner", banner)):
+                    self.assertGreater(text.count("agy -r "), 0, "%s prints no paste line" % name)
+                    self.assertEqual(text.count("agy -r "), text.count(expected), "%s: %s" % (name, text))

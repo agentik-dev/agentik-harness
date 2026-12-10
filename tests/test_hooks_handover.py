@@ -127,7 +127,6 @@ class StopHandoverTest(HookHandoverBase):
             ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
             ("latched", {"successor_cid": SUCC}, {}),
             ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
-            ("bare-interactive", {}, {}),
         ]
         for idx, (why, meter_over, payload_over) in enumerate(cases):
             with self.subTest(why=why, idx=idx):
@@ -194,16 +193,16 @@ class StopHandoverTest(HookHandoverBase):
                          os.path.join(sdir, "2026-12-06-10.md"))
         self.seed()
         charter = os.path.join(sdir, "2026-12-06-10.md")
-        # Bare interactive tab with a charter on disk still blocks auto-handover
+        # A tab with no wrapper and a charter on disk hands over through the charter (design/46 4.1a)
         self.assertEqual(
             evaluate_stop_handover(
                 self.stop_payload(), read_meter(CID), DEFAULT_PREFERENCES["context"], env={}, charter=charter
             ),
-            (False, "bare-interactive"),
+            (True, "respawn"),
         )
-        self.assertEqual(self.stop()["decision"], "stop")
-        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
-            reason = self.stop()["reason"]
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        reason = resp["reason"]
         self.assertIn("Update the sitting charter `%s`" % charter, reason)
         self.assertIn("respawn --charter %s --mode interactive" % charter, reason)
 
@@ -237,27 +236,178 @@ class StopHandoverTest(HookHandoverBase):
         self.seed("conv-loop2", session_mode="unattended")
         self.assertEqual(self.stop("conv-loop2")["decision"], "stop")
 
-    def test_bare_interactive_tab_stops_quietly_and_shows_banner_hint(self):
+    HINT = (
+        "At 350k ceiling: finish current step, then run 'agentik harness respawn "
+        "--ephemeral' or start a fresh 'agentik harness session'."
+    )
+
+    def test_bare_interactive_tab_hands_over_once_by_default(self):
+        self.assertIs(DEFAULT_PREFERENCES["context"]["auto_handover_interactive"], True)
+        self.seed()
+        for cfg in ({}, {"auto_handover_interactive": None}, DEFAULT_PREFERENCES["context"]):
+            self.assertEqual(
+                evaluate_stop_handover(self.stop_payload(), read_meter(CID), cfg, env={}, charter=None),
+                (True, "respawn"),
+            )
+        for ev in ("SessionStart", "PreInvocation"):
+            resp = handle_hook_event(ev, {"conversationId": CID, "cwd": self.repo}, host="agy")
+            self.assertNotIn(self.HINT, json.dumps(resp), ev)
+            self.assertIn("the Stop hook hands over automatically", json.dumps(resp), ev)
+        first = self.stop()
+        self.assertEqual(first["decision"], "continue")
+        self.assertIn("Run `agentik harness respawn --ephemeral --mode interactive`.", first["reason"])
+        self.assertTrue(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+        self.assertEqual(self.stop()["decision"], "stop")
+
+    def test_no_wrapper_stop_step_and_banner_carry_respawns_paste_line(self):
+        # F4: one function builds the paste line; the Stop step, respawn and the banner agree
+        import shlex
+        from agentik_harness import conversations_client as cc
+        from tests.test_respawn_handover import FakeLS
+        self.seed()
+        reason = self.stop()["reason"]
+        prompt = cc.build_handover_prompt(
+            "interactive", handover_path=cc.ephemeral_handover_path(CID), predecessor_cid=CID)
+        self.assertIn("\n    cd <repo> && agy -r <successor> -i %s\n" % shlex.quote(prompt), reason + "\n")
+        self.assertIn("Make zero file edits and start zero helpers.", reason)
+
+        self.write(cc.ephemeral_handover_path(CID),
+                   "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": CID, "PWD": self.repo,
+                                          "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9",
+                                          "ANTIGRAVITY_CSRF_TOKEN": "t"}):
+            with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid=SUCC)):
+                rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
+        self.assertEqual(rc, 0, err)
+        paste = out.split("attach this terminal to the successor:\n    ", 1)[1].splitlines()[0]
+        self.assertEqual(paste, cc.attach_command(self.repo, SUCC, prompt))
+        self.assertIn(paste.split(" -i ", 1)[1], reason)
+
+        md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("```\n%s\n```" % paste, md)
+        # once the wrapper has started the successor with its prompt, the banner drops the -i
+        patch_meter(SUCC, {"initial_prompt_consumed": True})
+        md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("```\ncd %s && agy -r %s\n```" % (shlex.quote(self.repo), SUCC), md)
+
+    def test_every_paste_line_is_built_by_the_one_function(self):
+        # fix 2 F2 and F3: each caller's output, listed; -i drops only where the wrapper started it
+        import io
+        from agentik_harness import conversations_client as cc
+        from agentik_harness.session_loop import SessionSupervisor
+        self.seed()
+        patch_meter(CID, {"workspace": self.repo, "successor_cid": SUCC, "handover_state": "completed"})
+        prompt = "Orient and park: make zero file edits and start zero helpers."
+        patch_meter(SUCC, {"predecessor_cid": CID, "initial_prompt": prompt, "workspace": self.repo})
+        self.write(cc.ephemeral_handover_path(CID),
+                   "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
+        stop_prompt = cc.build_handover_prompt(
+            "interactive", handover_path=cc.ephemeral_handover_path(CID), predecessor_cid=CID)
+        wrapper = {"AGENTIK_INTERACTIVE_WRAPPER": "1"}
+
+        def outputs():
+            got = {}
+            with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": CID, "PWD": self.repo}):
+                got["respawn refusal"] = self.run_cli("respawn", "--ephemeral")[2]
+            meter = read_meter(CID)
+            for name, extra in (("no wrapper", {}), ("wrapper", wrapper)):
+                with mock.patch.dict(os.environ, extra):
+                    got["Stop step, %s" % name] = hooks.build_handover_instruction(
+                        CID, meter, {}, "interactive")
+                    got["banner, %s" % name] = hooks._handover_callout(meter, self.repo)
+            got["session_loop attach line"] = SessionSupervisor._attach_line(meter, SUCC, None)
+            return got
+
+        def check(got, succ_prompt):
+            line = cc.attach_command(self.repo, SUCC, succ_prompt)
+            stop_line = "cd <repo> && " + cc.agy_resume_line("<successor>", stop_prompt)
+            for name, text in sorted(got.items()):
+                with self.subTest(caller=name, consumed=succ_prompt is None):
+                    want = stop_line if name.startswith("Stop step") else line
+                    self.assertGreater(text.count("agy -r "), 0, text)
+                    self.assertEqual(text.count("agy -r "), text.count(want), text)
+
+        check(outputs(), prompt)
+        # the wrapper starts the successor with its prompt and marks it consumed: -i drops
+        patch_meter(SUCC, {"initial_prompt_consumed": True})
+        got = outputs()
+        self.assertNotIn(" -i ", "".join(v for k, v in got.items() if not k.startswith("Stop step")))
+        check(got, None)
+
+    def test_opt_out_reads_false_no_off_zero_in_any_case(self):
+        # F5: false, no, off, 0 (bool, number or string, any case) opt out; any other value is true
+        self.seed()
+        meter = read_meter(CID)
+        offs = [False, 0, "false", "no", "off", "0", "FALSE", "No", "OFF", "oFf", " no "]
+        ons = [True, 1, "true", "yes", "on", "1", "TRUE", "maybe", "", None]
+        for val in offs:
+            with self.subTest(off=val):
+                self.assertEqual(
+                    evaluate_stop_handover(self.stop_payload(), meter, {"auto_handover_interactive": val}, env={}),
+                    (False, "opt-out"),
+                )
+        for val in ons:
+            with self.subTest(on=val):
+                self.assertEqual(
+                    evaluate_stop_handover(self.stop_payload(), meter, {"auto_handover_interactive": val}, env={}),
+                    (True, "respawn"),
+                )
+        for idx, text in enumerate(("false", "no", "Off", '"FALSE"', "'No'", "0", "OFF")):
+            with self.subTest(config=text):
+                self.write_config("context:\n  auto_handover_interactive: %s\n" % text)
+                cid = "conv-f5-%d" % idx
+                self.seed(cid)
+                self.assertEqual(self.stop(cid)["decision"], "stop")
+                self.assertIn("`context.auto_handover_interactive: false`", json.dumps(self.pre_invocation(cid)))
+        self.write_config("context:\n  auto_handover_interactive: yes\n")
+        self.seed("conv-f5-on")
+        self.assertEqual(self.stop("conv-f5-on")["decision"], "continue")
+
+    def test_unattended_opt_out_reads_values_as_the_interactive_key_does(self):
+        # fix 2 F6: auto_handover_unattended shares the interactive key's reading
+        self.seed()
+        meter = dict(read_meter(CID), session_mode="unattended")
+        offs = [False, 0, "false", "no", "off", "0", "FALSE", "No", "OFF", "oFf", " no "]
+        ons = [True, 1, "true", "yes", "on", "1", "TRUE", "maybe", "", None]
+        for key in ("auto_handover_unattended", "auto_handover_interactive"):
+            mode_meter = meter if key == "auto_handover_unattended" else dict(meter, session_mode="interactive")
+            for val in offs:
+                with self.subTest(key=key, off=val):
+                    self.assertEqual(
+                        evaluate_stop_handover(self.stop_payload(), mode_meter, {key: val}, env={}),
+                        (False, "opt-out"))
+            for val in ons:
+                with self.subTest(key=key, on=val):
+                    self.assertEqual(
+                        evaluate_stop_handover(self.stop_payload(), mode_meter, {key: val}, env={}),
+                        (True, "respawn"))
+        # each key reads only its own mode
+        self.assertEqual(evaluate_stop_handover(
+            self.stop_payload(), meter, {"auto_handover_interactive": "no"}, env={}), (True, "respawn"))
+
+    def test_opt_out_tab_stops_quietly_and_shows_banner_hint(self):
+        self.write_config("context:\n  auto_handover_interactive: false\n")
         self.seed()
         self.assertEqual(
-            evaluate_stop_handover(self.stop_payload(), read_meter(CID), {}, env={}, charter=None),
-            (False, "bare-interactive"),
+            evaluate_stop_handover(
+                self.stop_payload(), read_meter(CID), {"auto_handover_interactive": False}, env={}, charter=None
+            ),
+            (False, "opt-out"),
         )
         self.assertEqual(self.stop()["decision"], "stop")
         self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
 
-        hint = (
-            "At 350k ceiling: finish current step, then run 'agentik harness respawn "
-            "--ephemeral' or start a fresh 'agentik harness session'."
-        )
         for ev in ("SessionStart", "PreInvocation"):
             resp = handle_hook_event(ev, {"conversationId": CID, "cwd": self.repo}, host="agy")
             md = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-            self.assertIn(hint, md, ev)
+            self.assertIn(self.HINT, md, ev)
+        self.assertIn("`context.auto_handover_interactive: false`", json.dumps(self.pre_invocation()))
 
+        # The wrapper changes only the /exit text and the paste line, never whether Stop hands over.
         with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "stop")
             wrapped_md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-            self.assertNotIn(hint, wrapped_md)
+            self.assertIn(self.HINT, wrapped_md)
 
 
 class SwarmWaveGuardTest(HookHandoverBase):

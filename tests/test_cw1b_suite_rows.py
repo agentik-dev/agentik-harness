@@ -126,5 +126,62 @@ class ConfigMendTest(Base):
         self.assertTrue(self.remedy("confg").endswith(" config"))
 
 
+DECISIONS_TOOL = (
+    "#!/bin/sh\n"
+    "if [ \"$1\" = describe ]; then\n"
+    "  printf '{\"schema\":\"agentik.describe/1\",\"ok\":true,\"tool\":\"decisions\","
+    "\"version\":\"0.25.0\",\"summary\":\"Decision ledger.\",\"repo\":\"agentik-dev/agentik-decisions\","
+    "\"plugin\":\"decisions@agentik\",\"needs\":[],\"verbs\":[],"
+    "\"reads\":[{\"kind\":\"status\",\"name\":\"backlog\",\"argv\":[\"backlog\",\"--json\"]}]}\\n'\n"
+    "  exit 0\n"
+    "fi\n"
+    "if [ \"$1\" = backlog ]; then\n"
+    "  printf '{\"schema\":\"agentik.decisions.backlog/1\",\"ok\":true,\"repos\":[{\"handoff\":\"HANDOFF.md\","
+    "\"steps\":[{\"n\":1,\"line\":5,\"title\":\"A step\",\"done\":false,\"state\":{\"word\":\"open\"}}],"
+    "\"items\":[]}],\"skipped\":[]}\\n'\n"
+    "  exit 0\n"
+    "fi\n"
+    "exit 0\n"
+)
+
+
+class PluginOnlyToolTest(Base):
+    """n204: a tool installed as a plugin alone, with no `agentik-<tool>` on PATH, is read by
+    `status` and `inbox` through the finder, as `config` and `doctor` read it."""
+
+    def setUp(self):
+        super().setUp()
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", "-C", self.work, "init", "-q"], env=git_env, check=True)
+        root = os.path.join(self.home, ".claude", "plugins", "cache", "agentik", "decisions", "1.0.0")
+        self.exe = self.stub("agentik-decisions", DECISIONS_TOOL, folder=os.path.join(root, "bin"))
+        with open(os.path.join(self.home, ".claude", "plugins", "installed_plugins.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump({"version": 2, "plugins": {"decisions@agentik": [
+                {"scope": "user", "version": "1.0.0", "installPath": root}]}}, fh)
+        self.ps = os.path.join(self.tmp, "ps.txt")
+        with open(self.ps, "w", encoding="utf-8") as fh:
+            fh.write("  PID  PPID   UID ELAPSED COMMAND\n%5d     1 %5d   00:05 python3 status\n"
+                     % (os.getpid(), os.getuid()))
+
+    def test_status_reads_a_plugin_only_tool(self):
+        rc, out, err = self.inproc("status", "--ps", self.ps, "--json")
+        self.assertEqual(rc, 0, err)
+        st = json.loads(out)
+        self.assertEqual(st["backlog"]["open"], 1, out)
+
+    def test_inbox_asks_a_plugin_only_tool(self):
+        from agentik_suite import inbox
+        from agentik_suite.cli import Command
+        old = os.getcwd()
+        os.chdir(self.work)
+        try:
+            cmd = Command(["inbox"], self.env(), io.StringIO(), io.StringIO())
+            reads = inbox._reads(cmd)
+        finally:
+            os.chdir(old)
+        self.assertEqual(reads.get("backlog", {}).get("exe"), self.exe, reads)
+
+
 if __name__ == "__main__":
     unittest.main()

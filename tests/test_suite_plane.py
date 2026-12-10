@@ -825,6 +825,18 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         self.assertEqual(rc_off, 0, out_off + err_off)
         self.assertTrue(json.loads(out_off)["ok"])
 
+    def test_public_consult_registration(self):
+        from agentik_suite import tools
+
+        lib_dir = str(REPO_ROOT / "plugin" / "lib")
+        pub = tools.public(lib_dir)
+        self.assertEqual(pub["tools"]["consult"], "agentik-dev/agentik-consult")
+        self.assertNotIn("consult", pub["needs"])
+        self.assertNotIn("consult", pub["own_command"])
+        self.assertNotIn("consult", pub["reads"])
+        # page() names only a tool that installs its own command, so consult has none
+        self.assertIsNone(tools.page(lib_dir, "consult"))
+
     def test_public_observer_registration_and_workbox_https_uv_update(self):
         from agentik_suite import plan, tools
 

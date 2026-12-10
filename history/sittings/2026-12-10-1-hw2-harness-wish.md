@@ -11,7 +11,7 @@
 ## Done-ness
 - [x] the sitting's page written at open: this file; a small change (suite entry 17), no packet
 - [x] n15 filed and fixed: `spawn` on a service answer that is not an object
-- [ ] n16 filed and fixed: a malformed `ANTIGRAVITY_LS_ADDRESS` gives a traceback
+- [x] n16 filed and fixed: a malformed `ANTIGRAVITY_LS_ADDRESS` gives a traceback
 - [ ] n12: the `help` form's refusal line
 - [ ] n1, n2, n7, n9, n13 read and left with a reason
 - [ ] tests red at the pin and green; lint, doclint, hygiene clean; the full check queued through the gate after the last commit

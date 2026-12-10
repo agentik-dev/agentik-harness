@@ -194,13 +194,16 @@ def _drain(job):
             return "eof"
         if not data:
             return "eof"
+        if job.get("drop"):
+            continue
         job["size"] += len(data)
         if job["size"] > CAP:
             return "cap"
         job["chunks"].append(data)
 
 
-def run_all(jobs, env, then=None, deadline=None, walls=None, errs=None, times=None, cwd=None):
+def run_all(jobs, env, then=None, deadline=None, walls=None, errs=None, times=None, cwd=None,
+            drop=None):
     """{key: (exit or None, stdout bytes, state)} for jobs [(key, argv)], every one started at
     once, under one deadline (WALL seconds from now when none is given). State is `ran`, `timed
     out` (still running at the deadline, or not started by it) or `unreadable` (it could not
@@ -218,7 +221,9 @@ def run_all(jobs, env, then=None, deadline=None, walls=None, errs=None, times=No
     named by a relative path (found through a relative or empty PATH entry) is made absolute
     against the caller's folder before any process starts, so it names the file the caller found,
     and each process's `PWD` names `cwd`, with no `OLDPWD` (that packet's fix of review 1, R1, R3).
-    With no `cwd`, each job and the environment are as given."""
+    With no `cwd`, each job and the environment are as given. `drop`, a set of keys whose stdout
+    is read and thrown away, so it never passes CAP and its result holds no bytes (commons' n323:
+    a sender judged by its exit alone)."""
     t0 = time.monotonic()
     if walls is None:
         deadline = t0 + WALL if deadline is None else deadline
@@ -234,7 +239,7 @@ def run_all(jobs, env, then=None, deadline=None, walls=None, errs=None, times=No
         queue.extend(place(job) for job in (then(key, result) if then else ()))
 
     try:
-        _run(queue, live, finish, env, deadline, walls, errs, cwd)
+        _run(queue, live, finish, env, deadline, walls, errs, cwd, drop or ())
     except BaseException:
         _end_all(live)
         live.clear()
@@ -273,7 +278,7 @@ def _placed(cwd, env):
     return place, cwd, env
 
 
-def _run(queue, live, finish, env, deadline, walls, errs, cwd=None):
+def _run(queue, live, finish, env, deadline, walls, errs, cwd=None, drop=()):
     """run_all's loop: it starts, drains and ends jobs until none is live or the walls pass."""
     while True:
         while queue:
@@ -293,7 +298,7 @@ def _run(queue, live, finish, env, deadline, walls, errs, cwd=None):
                                         stderr=subprocess.DEVNULL if eout is None else eout,
                                         env=dict(env), start_new_session=True, cwd=cwd)
                 live[key] = {"proc": proc, "fd": fd, "chunks": [], "size": 0, "open": True,
-                             "end": end, "efd": efd, "err": b""}
+                             "end": end, "efd": efd, "err": b"", "drop": key in drop}
             except (OSError, ValueError):
                 os.close(fd)
                 if efd is not None:

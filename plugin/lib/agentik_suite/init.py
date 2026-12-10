@@ -22,7 +22,7 @@ KEPT = (".git", ".DS_Store")  # what an empty folder may hold already (R4.6)
 SKIP = (".DS_Store",)  # never copied from the scaffold
 WALL = 10.0  # git init's wall, in seconds (R5)
 NAMED = 3  # the entries a refusal names before `and N more`
-NAME_CUT = 100  # the characters of DIR's name the stage's name holds (packet ci1-init-undo R1)
+NAME_CUT = 100  # the bytes of DIR's name the stage's name holds (packet ci1-init-undo R1; n343)
 
 
 def scaffold(lib):
@@ -161,13 +161,14 @@ def _undo(moved, made, path):
                 pass
 
 
-def _back(there, moved, made, path, stage):
+def _back(there, moved, made, path, stage, renamed):
     """The undo after a failure or an interruption (ci1-init-undo R2): what init moved into DIR;
-    where DIR was absent and the stage is gone, it was renamed to DIR whole, so each path init
-    wrote there and DIR itself, where it is then empty. SIGINT and SIGTERM are ignored from its
-    start until `_write` restores them, so it always finishes (F1)."""
+    where DIR was absent and this run's rename made it (`renamed`), each path init wrote there and
+    DIR itself, where it is then empty. A stage gone without that rename is another program's
+    doing, and DIR, if any, is its own (n344). SIGINT and SIGTERM are ignored from its start until
+    `_write` restores them, so it always finishes (F1)."""
     _ignore()
-    if there or os.path.lexists(stage):
+    if there or not renamed:
         _undo(moved, made, path)
         return
     _undo(sorted(made), made, path)
@@ -230,8 +231,12 @@ def do_init(cmd, nouns):
 
 def _stage_name(path):
     """The stage's prefix, `.<DIR's name>.init-<pid>.`: hidden, and a leftover says whose it is
-    (packet ci1-init-undo R1); the name cut to NAME_CUT characters, under the file system's bound."""
-    return ".%s.init-%d." % (os.path.basename(path)[:NAME_CUT], os.getpid())
+    (packet ci1-init-undo R1); the name cut to NAME_CUT bytes, whole characters only, under a file
+    system bounded in bytes (n343)."""
+    name = os.path.basename(path)
+    while len(os.fsencode(name)) > NAME_CUT:
+        name = name[:-1]
+    return ".%s.init-%d." % (name, os.getpid())
 
 
 def _ignore():
@@ -256,32 +261,58 @@ def _term(signum, frame):
 
 def _write(*args):
     """`_staged` with SIGTERM and SIGINT turned into its undo, each handler before restored after
-    (R3, F1); a SIGINT handler other than Python's own is left in place until the undo."""
+    (R3, F1); a SIGINT handler other than Python's own is left in place until the undo, and a
+    SIGTERM the process inherited as ignored stays ignored (n342). The handlers are set inside
+    the `try`, so a signal on the way in still restores them (n347)."""
     saved = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        signal.signal(signal.SIGTERM, _term)
-    except ValueError:  # not the main thread: the handlers stay
-        return _staged(*args)
-    if saved[signal.SIGINT] is signal.default_int_handler:
-        signal.signal(signal.SIGINT, _term)
-    try:
+        try:
+            if saved[signal.SIGTERM] != signal.SIG_IGN:
+                signal.signal(signal.SIGTERM, _term)
+            if saved[signal.SIGINT] is signal.default_int_handler:
+                signal.signal(signal.SIGINT, _term)
+        except ValueError:  # not the main thread: the handlers stay
+            saved = {}
+            return _staged(*args)
         return _staged(*args)
     finally:
         for sig, was in saved.items():
             signal.signal(sig, signal.SIG_DFL if was is None else was)
 
 
+def _hold():
+    """SIGINT and SIGTERM held (blocked, not ignored) until `_release`, so one sent while the stage
+    is made arrives once its name is bound (n341); None where the mask cannot be set."""
+    try:
+        return signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM))
+    except (AttributeError, ValueError, OSError):
+        return None
+
+
+def _release(mask):
+    if mask is not None:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+
+
 def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_shown):
     """R5: the tree staged beside DIR, then moved in; None when done, git's text when git init
     failed. An OSError is exit 1 with DIR as it was; any other exception, an interrupt among them,
-    is undone the same way and raised again (ci1-init-undo R2)."""
+    is undone the same way and raised again (ci1-init-undo R2). The undo runs from the `finally`,
+    so a signal while an exception is handled still undoes (n345); once the last move is done the
+    signals are ignored, so the stage is always removed (n346)."""
+    mask = _hold()
     try:
         stage = tempfile.mkdtemp(prefix=_stage_name(path), dir=parent)
     except OSError as e:
+        _release(mask)
         raise cmd.Usage("write_failed", "err.init.write", None, exit_code=1, path=parent_shown,
                         why=e.strerror or str(e), **slots)
-    moved, made = [], {}
+    except BaseException:
+        _release(mask)
+        raise
+    moved, made, ok, renamed = [], {}, False, False
     try:
+        _release(mask)  # a signal held across mkdtemp arrives here, with the stage bound (n341)
         os.chmod(stage, 0o755)
         for rel in listed:
             to = os.path.join(stage, rel)
@@ -294,10 +325,18 @@ def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_s
         if not kept:
             code, said = _git(git, stage, cmd.env)
             if code != 0:
+                ok = True
                 return said
         made = _made(stage)  # before the rename, so an interruption after it undoes the whole
         if not there:
-            os.rename(stage, path)
+            held = _hold()  # n344: the flag is set with the rename, so no signal falls between
+            try:
+                os.rename(stage, path)
+                renamed = True
+            finally:
+                _release(held)
+            _ignore()  # n346: done; `_write` restores the handlers
+            ok = True
             return None
         for name in sorted(os.listdir(stage)):
             to = os.path.join(path, name)
@@ -305,20 +344,26 @@ def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_s
                 raise cmd.Usage("not_empty", "err.init.full", None, found=name, **slots)
             os.rename(os.path.join(stage, name), to)
             moved.append(name)
+        _ignore()  # n346: done; `_write` restores the handlers
+        ok = True
         return None
     except OSError as e:
-        _back(there, moved, made, path, stage)
         where = e.filename if isinstance(e.filename, str) else path
         if where == stage or where.startswith(stage + os.sep):
             where = os.path.join(slots["dir"], os.path.relpath(where, stage))
         raise cmd.Usage("write_failed", "err.init.write", None, exit_code=1, path=where,
                         why=e.strerror or str(e), **slots)
-    except BaseException:  # ci1-init-undo R2: a refusal, an interrupt, any other: undone, then on
-        _back(there, moved, made, path, stage)
-        raise
-    finally:
-        if os.path.isdir(stage):
-            shutil.rmtree(stage, ignore_errors=True)
+    finally:  # ci1-init-undo R2: a refusal, an interrupt, any other: undone, then on (n345)
+        try:
+            if not ok:
+                try:
+                    _back(there, moved, made, path, stage, renamed)
+                except BaseException:  # a signal before its `_ignore`: `_term` ignored the rest
+                    _back(there, moved, made, path, stage, renamed)
+                    raise
+        finally:
+            if os.path.isdir(stage):
+                shutil.rmtree(stage, ignore_errors=True)
 
 
 def _git_failed(cmd, said, slots):

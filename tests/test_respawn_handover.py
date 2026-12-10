@@ -28,6 +28,57 @@ HANDOVER_TEXT = (
 )
 
 
+class FakeResp(object):
+    """A urlopen answer whose read() returns `body` or raises `read_exc`."""
+
+    def __init__(self, body=b"", read_exc=None):
+        self.body = body
+        self.read_exc = read_exc
+
+    def read(self):
+        if self.read_exc:
+            raise self.read_exc
+        return self.body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def bad_body_http_error(code, body_exc):
+    """An HTTPError whose error body cannot be read."""
+    import io
+    import urllib.error
+
+    class BadBody(urllib.error.HTTPError):
+        def read(self, *a):
+            raise body_exc
+
+    return BadBody("u", code, "x", {}, io.BytesIO(b""))
+
+
+def fake_urlopen(create, update=None):
+    """`create`/`update`: callables returning a FakeResp or raising."""
+    def fake(req, timeout=10):
+        url = req.full_url
+        if url.endswith("/GetConversation"):
+            return FakeResp(b'{"metadata": {"projectId": "p"}}')
+        if url.endswith("/CreateConversation"):
+            return create()
+        if url.endswith("/UpdateConversation"):
+            return update() if update else FakeResp(b'{"conversation": {"id": "x"}}')
+        return FakeResp(b"{}")
+    return fake
+
+
+def raiser(exc):
+    def f():
+        raise exc
+    return f
+
+
 class FakeLS(object):
     """Records ConversationService calls and answers like a live language server."""
 
@@ -361,6 +412,73 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(meter["handover_state"], "completed")
         self.assertNotIn("fallback_command", meter)
         self.assertNotIn("handover_error", meter)
+
+    def test_unreadable_http_error_body_is_a_failure_not_a_traceback(self):
+        # F1: the error body's read may raise; the create's failure is still written_unspawned
+        import http.client
+        import socket
+        for body_exc in (http.client.IncompleteRead(b"par"), OSError("reset"), socket.timeout("timed out")):
+            with self.subTest(exc=type(body_exc).__name__):
+                with mock.patch("urllib.request.urlopen", fake_urlopen(raiser(bad_body_http_error(403, body_exc)))):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env={
+                        "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"})
+                    self.assertIsNone(res)
+                    self.assertTrue(why.startswith("HTTP 403"), why)
+                    for cid in ("conv-f1-a", "conv-f1-b"):
+                        self.live_env(cid)
+                        self.write_handover(cid)
+                    self.live_env("conv-f1-a")
+                    rc, out, err = self.run_cli("respawn", "--ephemeral")
+                    self.assertEqual(rc, 2, err)
+                    self.assertIn("ConversationService unavailable (HTTP 403", err)
+                    meter = read_meter("conv-f1-a")
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertTrue(meter["handover_error"])
+                    self.live_env("conv-f1-b")
+                    rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended", "--json")
+                    self.assertEqual(rc, 2, err)
+                    self.assertEqual(json.loads(out)["handover_state"], "written_unspawned")
+                patch_meter("conv-f1-a", {"handover_state": "none"})
+                patch_meter("conv-f1-b", {"handover_state": "none"})
+
+    def test_failed_update_with_unreadable_body_keeps_the_successor_recorded(self):
+        # F1: the create succeeded; a later failing call never loses the successor
+        import http.client
+        self.live_env()
+        self.write_handover()
+        ok = lambda: FakeResp(json.dumps({"conversation": {"id": SUCC}}).encode())
+        upd = raiser(bad_body_http_error(500, http.client.IncompleteRead(b"par")))
+        with mock.patch("urllib.request.urlopen", fake_urlopen(ok, upd)):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("could not tag %s handed-over: HTTP 500" % PRED, err)
+        pred = read_meter(PRED)
+        self.assertEqual(pred["handover_state"], "completed")
+        self.assertEqual(pred["successor_cid"], SUCC)
+        self.assertEqual(read_meter(SUCC)["predecessor_cid"], PRED)
+        fake = FakeLS(new_cid="succ-other-0000-4000-8000-000000000003")
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc2, _, err2 = self.run_cli("respawn", "--ephemeral")
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(fake.by_method("CreateConversation"), [])
+        self.assertEqual(read_meter(PRED)["successor_cid"], SUCC)
+
+    def test_successor_is_recorded_before_the_predecessor_tag_call(self):
+        # F1: an unexpected exception in the tag call cannot lose the successor
+        self.live_env()
+        self.write_handover()
+        seen = {}
+
+        def fake(method, payload, env=None, timeout=10):
+            if method == "UpdateConversation":
+                seen["succ_at_update"] = read_meter(PRED).get("successor_cid")
+                return None, "HTTP 500: later"
+            return FakeLS()(method, payload, env=env, timeout=timeout)
+
+        with mock.patch.object(cc, "call_conversation_service", fake):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(seen["succ_at_update"], SUCC)
 
     def test_second_respawn_refuses_without_force(self):
         self.live_env()

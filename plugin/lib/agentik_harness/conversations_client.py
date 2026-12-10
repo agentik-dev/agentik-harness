@@ -105,7 +105,10 @@ def call_conversation_service(method, payload, env=None, timeout=10):
             raw = resp.read().decode("utf-8", errors="replace")
             return (json.loads(raw) if raw.strip() else {}), None
     except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
+        try:
+            body = exc.read().decode("utf-8", errors="replace")[:300]
+        except (OSError, ValueError, http.client.HTTPException):
+            body = ""  # an unreadable error body is still the HTTP failure, never a traceback
         return None, "HTTP %d: %s" % (exc.code, body)
     except (OSError, ValueError, http.client.HTTPException) as exc:
         return None, str(exc) or exc.__class__.__name__
@@ -651,12 +654,6 @@ def cmd_respawn(args, out, err):
             out.write("start the successor yourself:\n    %s\n" % fallback)
         return 2
 
-    pred_note = None
-    if pred_update:
-        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
-        if upd_err:
-            pred_note = "could not tag %s handed-over: %s" % (cid, upd_err)
-            warnings.append(pred_note)
     now = round(time.time(), 3)
     if cid:
         patch_meter(cid, {
@@ -669,6 +666,12 @@ def cmd_respawn(args, out, err):
             "fallback_command": None,
             "handover_error": None,
         }, env=env)
+    # The successor is recorded before any later call, so a failure there never lets a retry
+    # start a second one.
+    if pred_update:
+        _, upd_err = call_conversation_service("UpdateConversation", pred_update, env=env)
+        if upd_err:
+            warnings.append("could not tag %s handed-over: %s" % (cid, upd_err))
     seeded_ws = "" if is_ignored_workspace_path(repo, env) else repo
     new_meter_fields = {
         "predecessor_cid": cid,

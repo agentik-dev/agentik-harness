@@ -492,6 +492,10 @@ def main(argv=None, out=None, err=None, env=None):
             t = make_term(out=out, err=err, env=env_map)
             why = ("%s goes after %s: every word after it reaches agentik %s"  # row hw1 n14: quoted
                    % (" ".join(shlex.quote(w) for w in before), verb, " ".join((tool,) + words)))
+            if _first_positional(argv) == "help":  # row hw2 n12: the fix line keeps the help form
+                moved = "agentik harness help %s" % verb
+                why = ("%s is not read before help %s: it shows agentik %s --help"
+                       % (" ".join(shlex.quote(w) for w in before), verb, " ".join((tool,) + words)))
             if "--json" in before:  # row hw1 n11: the suite's `agentik.usage/1` refusal object
                 t.json({"schema": "agentik.usage/1", "ok": False,
                         "error": {"code": "usage", "message": why, "remedy": moved}})

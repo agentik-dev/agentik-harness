@@ -11,7 +11,7 @@
 ## Done-ness
 - [x] the sitting's page written at open: this file
 - [x] n212: the interrupted init leaves nothing beside DIR, held by a test
-- [ ] n154: a mended `config` line is offered only where its first name is a tool here
+- [x] n154: a mended `config` line is offered only where its first name is a tool here
 - [ ] n204: `status` and `inbox` reach a tool through the finder, as `config` and `doctor` do
 - [ ] n313: the lone `v` after `-` or `_`, held by a test
 - [ ] n233, n336: left, each with its reason in the build's record
@@ -28,7 +28,7 @@
 - none
 
 ## Next act
-n154: a mended config line checked against the tools here.
+n204: status and inbox through the finder.
 
 ## Exit
 open

@@ -108,5 +108,23 @@ class InitInterruptedTest(Base):
         self.assertEqual(os.listdir(self.work), ["hq"])
 
 
+class ConfigMendTest(Base):
+    """n154: a mended `config` line is offered only where config would take its first name."""
+
+    def remedy(self, *args):
+        rc, out, err = self.inproc(*(args + ("--json",)))
+        self.assertEqual(rc, 2, err)
+        return json.loads(out)["error"]["remedy"]
+
+    def test_no_tool_name_is_not_mended_into_config(self):
+        self.assertTrue(self.remedy("confg", "x").endswith(" help config"))
+        self.assertTrue(self.remedy("confg", "x.kind").endswith(" help config"))
+
+    def test_a_tool_name_is_still_mended(self):
+        self.assertTrue(self.remedy("confg", "harness").endswith(" config harness"))
+        self.assertTrue(self.remedy("confg", "suite").endswith(" config suite"))
+        self.assertTrue(self.remedy("confg").endswith(" config"))
+
+
 if __name__ == "__main__":
     unittest.main()

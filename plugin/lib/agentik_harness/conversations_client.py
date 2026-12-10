@@ -1,5 +1,6 @@
 """Antigravity `ConversationService` client, session spawn, charter respawn, and unified status."""
 
+import http.client
 import json
 import os
 import re
@@ -106,8 +107,8 @@ def call_conversation_service(method, payload, env=None, timeout=10):
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")[:300]
         return None, "HTTP %d: %s" % (exc.code, body)
-    except (OSError, ValueError) as exc:
-        return None, str(exc)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return None, str(exc) or exc.__class__.__name__
 
 
 def list_conversations(page_size=20, env=None, timeout=10):
@@ -429,10 +430,17 @@ def _attach_command(repo, cid, initial_prompt=None):
     return cmd
 
 
-def _fallback_command(repo, source_path):
-    return "cd %s && agy -i %s" % (
-        shlex.quote(repo), shlex.quote("Read %s and continue" % source_path)
-    )
+def _fallback_command(repo, mode, source_path, prompt=None):
+    """The line that starts a successor by hand when the conversation service is out.
+
+    Interactive: the orient-and-park prompt, so a fresh tab never starts unasked work.
+    Unattended: `Read <path> and continue`.
+    """
+    if mode == "interactive" and prompt:
+        text = prompt
+    else:
+        text = "Read %s and continue" % source_path
+    return "cd %s && agy -i %s" % (shlex.quote(repo), shlex.quote(text))
 
 
 def _emit_json(out, doc):
@@ -623,7 +631,7 @@ def cmd_respawn(args, out, err):
         new_cid = ""
     if failure or not new_cid:
         why = failure or "CreateConversation returned no conversation id"
-        fallback = _fallback_command(repo, source_path)
+        fallback = _fallback_command(repo, mode, source_path, prompt_text)
         if cid:
             patch_meter(cid, {
                 "handover_state": "written_unspawned",

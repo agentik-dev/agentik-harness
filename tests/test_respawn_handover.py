@@ -278,12 +278,71 @@ class RespawnHandoverTest(HarnessBase):
         self.assertIn("ConversationService unavailable", err)
         self.assertIn("ANTIGRAVITY_LS_ADDRESS or ANTIGRAVITY_CSRF_TOKEN is unset", err)
         self.assertIn("start the successor yourself:\n    cd ", out)
-        self.assertIn("agy -i 'Read %s and continue'" % path, out)
+        # R2(a): an interactive fallback orients and parks; it never invites unasked work
+        prompt = cc.build_handover_prompt("interactive", handover_path=path, predecessor_cid=PRED)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote(prompt))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", out)
+        self.assertNotIn("and continue", out)
         meter = read_meter(PRED)
         self.assertEqual(meter["handover_state"], "written_unspawned")
         self.assertEqual(meter["handover_path"], path)
+        self.assertEqual(meter["handover_mode"], "interactive")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertIn("ANTIGRAVITY_LS_ADDRESS", meter["handover_error"])
         self.assertNotIn("successor_cid", meter)
-        self.assertIn("agy -i", meter["fallback_command"])
+
+    def test_unattended_fallback_keeps_read_and_continue(self):
+        # R2(b)
+        self.live_env()
+        charter = os.path.abspath(self.charter)
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(fail_create="HTTP 403: sandbox")):
+            rc, out, err = self.run_cli("respawn", "--charter", self.charter, "--mode", "unattended")
+        self.assertEqual(rc, 2)
+        self.assertIn("ConversationService unavailable (HTTP 403: sandbox)", err)
+        expected = "cd %s && agy -i %s" % (self.repo, shlex.quote("Read %s and continue" % charter))
+        self.assertIn("\n    %s\n" % expected, out)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertEqual(meter["handover_mode"], "unattended")
+        self.assertEqual(meter["fallback_command"], expected)
+        self.assertNotIn("successor_cid", meter)
+
+    def test_create_with_no_conversation_id_is_written_unspawned(self):
+        # R2(c)
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid="")):
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2)
+        self.assertIn("CreateConversation returned no conversation id", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertIn("Make zero file edits", meter["fallback_command"])
+        self.assertNotIn("successor_cid", meter)
+
+    def test_http_protocol_error_is_returned_and_respawn_writes_unspawned(self):
+        # R2(d)
+        import http.client
+        self.live_env()
+        self.write_handover()
+        boom = mock.Mock(side_effect=http.client.BadStatusLine("garbage"))
+        with mock.patch("urllib.request.urlopen", boom):
+            res, why = cc.call_conversation_service("CreateConversation", {})
+            self.assertIsNone(res)
+            self.assertIsInstance(why, str)
+            self.assertTrue(why)
+            for exc in (http.client.IncompleteRead(b"x"), http.client.RemoteDisconnected("gone")):
+                boom.side_effect = exc
+                self.assertIsNone(cc.call_conversation_service("CreateConversation", {})[0])
+            boom.side_effect = http.client.BadStatusLine("garbage")
+            rc, out, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("ConversationService unavailable", err)
+        self.assertNotIn("Traceback", err)
+        meter = read_meter(PRED)
+        self.assertEqual(meter["handover_state"], "written_unspawned")
+        self.assertNotIn("successor_cid", meter)
 
     def test_http_refusal_fallback_json_and_retry_clears_error(self):
         self.live_env()

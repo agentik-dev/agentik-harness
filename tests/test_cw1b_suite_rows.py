@@ -183,5 +183,20 @@ class PluginOnlyToolTest(Base):
         self.assertEqual(reads.get("backlog", {}).get("exe"), self.exe, reads)
 
 
+class LoneVersionVTest(unittest.TestCase):
+    """n313: a named version behind a lone `v` that follows a `-` or `_` is scrubbed; a `v` that
+    follows a letter or a `.` is no lone `v`, so the text stays."""
+
+    def test_v_after_dash_or_underscore(self):
+        from agentik_suite import scrub
+        m = scrub.build({}, versions=["0.12.6-acme.1"])
+        for text, want in (("zipkit-v0.12.6-acme.1.tgz", "zipkit-v<source-1>.tgz"),
+                           ("x_v0.12.6-acme.1", "x_v<source-1>"),
+                           ("x v0.12.6-acme.1", "x v<source-1>")):
+            self.assertEqual(scrub.scrub(text, m)[0], want)
+        for text in ("xv0.12.6-acme.1", "x.v0.12.6-acme.1"):
+            self.assertEqual(scrub.scrub(text, m)[0], text)
+
+
 if __name__ == "__main__":
     unittest.main()

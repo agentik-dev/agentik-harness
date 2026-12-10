@@ -19,6 +19,7 @@ DECISIONS.md: sibling  # ledger naming sibling tools
 decisions/*.md: sibling  # the ADR files of the ledger
 decisions/archive/*: sibling  # the earlier ledger file and its answered lines, kept by the import
 decisions/log.jsonl: sibling  # the ledger's log
+decisions/proposed/*: sibling  # draft ADRs
 .gitattributes: sibling  # the log's merge line names its folder
 HANDOFF.md: sibling  # build order naming sibling tools
 Makefile: sibling  # check and install targets

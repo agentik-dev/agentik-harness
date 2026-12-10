@@ -388,6 +388,13 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
             cmd_argv.extend(["--model", model])
         return cmd_argv, child_env, env_overrides
 
+    if host == "auggie":
+        auggie_bin = _find_binary("auggie", env, explicit=env.get("AUGGIE_BIN")) or "auggie"
+        cmd_argv = [auggie_bin, "--print", prompt]
+        if model:
+            cmd_argv.extend(["--model", model])
+        return cmd_argv, child_env, env_overrides
+
     agy_bin = _find_binary("agy", env, explicit=env.get("AGY_BIN")) or "agy"
     cmd_argv = [agy_bin, "-p", prompt]
     if model:
@@ -568,6 +575,15 @@ def cmd_exec(args, out, err):
 
     prefs, _ = load_merged_preferences(cwd=cwd, env=env)
     explicit_host = getattr(args, "host", None)
+    if lane != "subscription" and explicit_host == "auggie":
+        return _emit_refusal(
+            "auggie runs on the subscription lane only (cannot use --lane %s)" % lane,
+            remedy="agentik harness exec --host auggie --lane subscription -- %s" % shlex.quote(prompt),
+            as_json=as_json,
+            out=out,
+            err=err,
+            term_obj=t,
+        )
     if lane == "subscription":
         try:
             host, host_source = resolve_session_host(
@@ -577,9 +593,9 @@ def cmd_exec(args, out, err):
             )
         except ValueError as exc:
             return _emit_refusal(str(exc), as_json=as_json, out=out, err=err, term_obj=t)
-        if host not in ("claude", "agy"):
+        if host not in ("claude", "agy", "auggie"):
             return _emit_refusal(
-                "subscription lane supports claude or agy (resolved host: %s)" % host,
+                "subscription lane supports claude, agy or auggie (resolved host: %s)" % host,
                 remedy="agentik harness exec --host claude -- %s" % shlex.quote(prompt),
                 as_json=as_json,
                 out=out,

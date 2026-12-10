@@ -320,6 +320,28 @@ return json.dumps({"completed": completed, "halted": halted}, indent=2)
     }
 
 
+AUGGIE_COMMANDS = ("cli-ux", "decisions", "session")
+
+
+def auggie_command_files(prefs):
+    """Portable `.augment/commands/agentik-<name>.md` slash commands from the shared skill set.
+
+    Each is the skill's body under a front matter holding only `description`, which Auggie reads.
+    """
+    rendered = render_agy_plugin_files(prefs)
+    files = {}
+    for name in AUGGIE_COMMANDS:
+        text = rendered["skills/%s/SKILL.md" % name]
+        _, head, body = text.split("---", 2)
+        description = ""
+        for line in head.splitlines():
+            if line.startswith("description:"):
+                description = line[len("description:"):].strip()
+        body = body.lstrip("\n").replace("# Agentik Decisions (Antigravity)", "# Agentik Decisions", 1)
+        files["agentik-%s.md" % name] = "---\ndescription: %s\n---\n\n%s" % (description, body)
+    return files
+
+
 def auggie_rules_markdown(prefs):
     """Compact <2 KB `.augment/rules/agentik.md` rule sheet for the $200/month Auggie tier."""
     models = (prefs.get("models") or {}).get("auggie") or {}

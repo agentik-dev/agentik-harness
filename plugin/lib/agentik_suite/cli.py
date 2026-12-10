@@ -386,8 +386,7 @@ class Command:
         the root setup."""
         if prog.form(self.env, self.tool)[0] != prog.DOOR:
             return False
-        return self.typed is None or prog._names(self.typed, self.cwd, self.env,
-                                                 prog._on_path(self.env, self.tool))
+        return self.typed is None or prog.typed_starts(self.typed, self.cwd, self.env, self.tool)
 
     def again(self, swap, tail=()):
         """The line as typed, each argv index in `swap` replaced by its words, then `tail`; the

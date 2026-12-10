@@ -351,6 +351,8 @@ def _write(cmd, word, target, arg, login, public, listed):
             "word": word, "dry_run": bool(o["dry_run"])}
     if not o["json"]:  # under --json the target is in the one object alone (review 1 F1)
         t.line("issues.write.target", repo=where, number=number, login=login)
+    if word == "close" and _state(cmd, where, number) == "CLOSED":  # n332: before any comment
+        raise _usage(cmd, "closed", "err.issues.closed", exit_code=1, remedy=False, repo=where, number=number)
     if word == "label":
         held = _held(cmd, where, number)
         done.update(label=arg, label_made=arg not in _repo_labels(cmd, where))
@@ -380,6 +382,9 @@ def _write(cmd, word, target, arg, login, public, listed):
             code, _out, _err, state = send._run(["gh", "issue", "close", str(number), "-R", where,
                                                  "--reason", REASONS[o["close_as"] or "completed"]],
                                                 env, wall=send.FILE_WALL)
+            if code != 0:  # n330: a rerun would post the text again
+                raise _usage(cmd, "gh", "err.issues.write.posted", exit_code=1, remedy=False,
+                             repo=where, number=number)
     else:
         drop = [x for label in held if label in LABELS and label != arg for x in ("--remove-label", label)]
         code, _out, _err, state = send._run(["gh", "issue", "edit", str(number), "-R", where,
@@ -396,6 +401,14 @@ def _write(cmd, word, target, arg, login, public, listed):
 def _failed(cmd, word, state):
     mid = "err.issues.write.timeout" if state == "timed out" else "err.issues.write.failed"
     raise _usage(cmd, "gh", mid, exit_code=1, remedy=False, word=word, secs=send.FILE_WALL)
+
+
+def _state(cmd, where, number):
+    """The issue's state as gh gives it (`OPEN`, `CLOSED`), or None where it cannot be read."""
+    code, out, _err, _state = send._run(["gh", "issue", "view", str(number), "-R", where,
+                                         "--json", "state"], cmd.env)
+    data = _json(out) if code == 0 else None
+    return flat(data.get("state")).upper() if isinstance(data, dict) else None
 
 
 def _held(cmd, where, number):

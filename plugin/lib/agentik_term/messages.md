@@ -944,6 +944,8 @@ The picker's fixed words (row sc12-picker); a refusal's `!` is the writer's mark
 - `err.issues.line`: line `{line}` of the text fails the `{kind}` check, so nothing was sent
 - `err.issues.write.failed`: gh did not finish the `{word}`; read the issue on GitHub
 - `err.issues.write.timeout`: gh ran past `{secs}` s and was stopped; read the issue on GitHub
+- `err.issues.write.posted`: the text was posted on `{repo}`#`{number}`, the close was not; close it on GitHub, never by this close again, which posts the text twice
+- `err.issues.closed`: `{repo}`#`{number}` is closed already, so nothing was posted
 - `hint.issues.mend`: next: rewrite each line named above in your file, then run it again
 
 ## Issue

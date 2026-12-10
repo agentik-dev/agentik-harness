@@ -161,13 +161,14 @@ def _undo(moved, made, path):
                 pass
 
 
-def _back(there, moved, made, path, stage):
+def _back(there, moved, made, path, stage, renamed):
     """The undo after a failure or an interruption (ci1-init-undo R2): what init moved into DIR;
-    where DIR was absent and the stage is gone, it was renamed to DIR whole, so each path init
-    wrote there and DIR itself, where it is then empty. SIGINT and SIGTERM are ignored from its
-    start until `_write` restores them, so it always finishes (F1)."""
+    where DIR was absent and this run's rename made it (`renamed`), each path init wrote there and
+    DIR itself, where it is then empty. A stage gone without that rename is another program's
+    doing, and DIR, if any, is its own (n344). SIGINT and SIGTERM are ignored from its start until
+    `_write` restores them, so it always finishes (F1)."""
     _ignore()
-    if there or os.path.lexists(stage):
+    if there or not renamed:
         _undo(moved, made, path)
         return
     _undo(sorted(made), made, path)
@@ -309,7 +310,7 @@ def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_s
     except BaseException:
         _release(mask)
         raise
-    moved, made, ok = [], {}, False
+    moved, made, ok, renamed = [], {}, False, False
     try:
         _release(mask)  # a signal held across mkdtemp arrives here, with the stage bound (n341)
         os.chmod(stage, 0o755)
@@ -328,7 +329,12 @@ def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_s
                 return said
         made = _made(stage)  # before the rename, so an interruption after it undoes the whole
         if not there:
-            os.rename(stage, path)
+            held = _hold()  # n344: the flag is set with the rename, so no signal falls between
+            try:
+                os.rename(stage, path)
+                renamed = True
+            finally:
+                _release(held)
             _ignore()  # n346: done; `_write` restores the handlers
             ok = True
             return None
@@ -351,9 +357,9 @@ def _staged(cmd, source, listed, path, parent, there, kept, git, slots, parent_s
         try:
             if not ok:
                 try:
-                    _back(there, moved, made, path, stage)
+                    _back(there, moved, made, path, stage, renamed)
                 except BaseException:  # a signal before its `_ignore`: `_term` ignored the rest
-                    _back(there, moved, made, path, stage)
+                    _back(there, moved, made, path, stage, renamed)
                     raise
         finally:
             if os.path.isdir(stage):

@@ -124,6 +124,26 @@ class InitSignalsTest(Base):
         self.assertEqual(os.listdir(dest), [])
         self.assertEqual(os.listdir(self.work), ["hq"])
 
+    def test_n344_an_undo_after_a_failed_rename_keeps_another_programs_dir(self):
+        dest = os.path.join(self.work, "hq")
+        real_rename = os.rename
+
+        def rename(a, b):  # another program removes the stage and makes DIR inside the window
+            if b == dest:
+                shutil.rmtree(a)
+                os.makedirs(dest)
+                with open(os.path.join(dest, "CLAUDE.md"), "w") as fh:
+                    fh.write("the other program's\n")
+                raise OSError(errno.ENOENT, "gone", a)
+            return real_rename(a, b)
+
+        with mock.patch.object(suite_init.os, "rename", side_effect=rename):
+            rc = self.init(dest)
+        self.assertEqual(rc, 1)
+        with open(os.path.join(dest, "CLAUDE.md")) as fh:
+            self.assertEqual(fh.read(), "the other program's\n")
+        self.assertEqual(os.listdir(self.work), ["hq"])
+
     def test_n346_a_signal_after_the_last_move_leaves_no_stage(self):
         dest = os.path.join(self.work, "hq")
         os.makedirs(dest)

@@ -434,11 +434,20 @@ def _respawn_repo(args, meter, env, charter=None):
     return "."
 
 
-def _attach_command(repo, cid, initial_prompt=None):
-    cmd = "cd %s && agy -r %s" % (shlex.quote(repo), cid)
+def agy_resume_line(cid, initial_prompt=None):
+    """`agy -r <cid>`, with `-i <prompt>` for an interactive successor not yet started."""
+    cmd = "agy -r %s" % cid
     if initial_prompt:
         cmd += " -i %s" % shlex.quote(initial_prompt)
     return cmd
+
+
+def attach_command(repo, cid, initial_prompt=None):
+    """The paste line: respawn's stdout and JSON, the Stop step and the banner all use it."""
+    return "cd %s && %s" % (shlex.quote(repo), agy_resume_line(cid, initial_prompt))
+
+
+_attach_command = attach_command
 
 
 def _fallback_command(repo, mode, source_path, prompt=None):

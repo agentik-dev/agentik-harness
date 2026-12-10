@@ -259,6 +259,37 @@ class StopHandoverTest(HookHandoverBase):
         self.assertTrue(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
         self.assertEqual(self.stop()["decision"], "stop")
 
+    def test_no_wrapper_stop_step_and_banner_carry_respawns_paste_line(self):
+        # F4: one function builds the paste line; the Stop step, respawn and the banner agree
+        import shlex
+        from agentik_harness import conversations_client as cc
+        from tests.test_respawn_handover import FakeLS
+        self.seed()
+        reason = self.stop()["reason"]
+        prompt = cc.build_handover_prompt(
+            "interactive", handover_path=cc.ephemeral_handover_path(CID), predecessor_cid=CID)
+        self.assertIn("\n    cd <repo> && agy -r <successor> -i %s\n" % shlex.quote(prompt), reason + "\n")
+        self.assertIn("Make zero file edits and start zero helpers.", reason)
+
+        self.write(cc.ephemeral_handover_path(CID),
+                   "## Goal\ng\n\n## Completed\nc\n\n## Working tree and branches\nw\n\n## Next act\nn\n")
+        with mock.patch.dict(os.environ, {"ANTIGRAVITY_CONVERSATION_ID": CID, "PWD": self.repo,
+                                          "ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9",
+                                          "ANTIGRAVITY_CSRF_TOKEN": "t"}):
+            with mock.patch.object(cc, "call_conversation_service", FakeLS(new_cid=SUCC)):
+                rc, out, err = self.run_cli("respawn", "--ephemeral", "--mode", "interactive")
+        self.assertEqual(rc, 0, err)
+        paste = out.split("attach this terminal to the successor:\n    ", 1)[1].splitlines()[0]
+        self.assertEqual(paste, cc.attach_command(self.repo, SUCC, prompt))
+        self.assertIn(paste.split(" -i ", 1)[1], reason)
+
+        md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("```\n%s\n```" % paste, md)
+        # once the wrapper has started the successor with its prompt, the banner drops the -i
+        patch_meter(SUCC, {"initial_prompt_consumed": True})
+        md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
+        self.assertIn("```\ncd %s && agy -r %s\n```" % (shlex.quote(self.repo), SUCC), md)
+
     def test_opt_out_reads_false_no_off_zero_in_any_case(self):
         # F5: false, no, off, 0 (bool, number or string, any case) opt out; any other value is true
         self.seed()

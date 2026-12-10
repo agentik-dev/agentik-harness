@@ -38,6 +38,12 @@ from .band import (
     transcript_parent_cid,
     valid_conversation_id,
 )
+from .conversations_client import (
+    agy_resume_line,
+    attach_command,
+    build_handover_prompt,
+    ephemeral_handover_path,
+)
 from .decisions_bridge import is_gated_path
 from .session_loop import bind_launch
 from .statusline import render_statusline
@@ -364,8 +370,17 @@ def build_handover_instruction(cid, meter, ctx_cfg, mode, charter=None, kind="re
                 "the fallback `cd <repo> && agy -r <successor>` command it prints, and stop."
             )
         else:
+            prompt = build_handover_prompt(
+                "interactive",
+                charter_path=charter,
+                handover_path=None if charter else ephemeral_handover_path(cid, env),
+                state_path=state_path,
+                predecessor_cid=cid,
+            )
             steps.append(
-                "Reply with the attach line it prints (`cd <repo> && agy -r <successor>`) and stop."
+                "Reply with the attach line it prints, which opens the successor with its "
+                "orient-and-park prompt, and stop. It reads:\n    cd <repo> && %s"
+                % agy_resume_line("<successor>", prompt)
             )
     else:
         steps.append("Stop; the successor resumes `Next act` on its own.")
@@ -470,9 +485,13 @@ def _handover_callout(meter, workspace, env=None):
                 "terminal tab in place to `%s` (fallback: `cd %s && agy -r %s`)."
                 % (succ[:8], succ, shlex.quote(ws_target), succ)
             )
+        succ_meter = read_meter(succ, env=env) or {}
+        prompt = None
+        if succ_meter.get("initial_prompt") and not succ_meter.get("initial_prompt_consumed"):
+            prompt = str(succ_meter["initial_prompt"])
         return (
             "\n\n**Handed over** to `%s`; attach this terminal to the successor:\n\n```\n"
-            "cd %s && agy -r %s\n```" % (succ, shlex.quote(ws_target), succ)
+            "%s\n```" % (succ, attach_command(ws_target, succ, prompt))
         )
     if meter.get("handover_state") == "written_unspawned" and meter.get("fallback_command"):
         return (

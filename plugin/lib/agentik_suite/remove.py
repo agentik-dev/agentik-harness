@@ -670,7 +670,9 @@ class Remove:
             t.json(obj)
             return code
         t.line("remove.close")
-        rows = [("ok", [t.text("remove.ran", command=c)], None) for c in commands]
+        # a command that failed is marked so, never ok (n300)
+        rows = [("ok" if r.get("exit") == 0 else "fail", [t.text("remove.ran", command=r["command"])], None)
+                for r in ran]
         rows += [("ok", [self.shown(p), t.text("remove.removed")], None) for p in removed]
         rows += [("note", [self.shown(p), why], None) for p, why in kept]
         rows += [("fail", [self.shown(p), why], None) for p, why in list(red) + list(stands)]

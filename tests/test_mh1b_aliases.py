@@ -179,14 +179,14 @@ class TestHelpNamesTheAliases(unittest.TestCase):
             rc = harness_cli.main(["--help"], out=out, err=err, env=env)
             self.assertEqual(rc, 0, err.getvalue())
             text = SGR_RE.sub("", out.getvalue())
-            lines = text.splitlines()
+            # a row wraps its words under a long command path: read the screen as one line
+            flat = re.sub(r"\s+", " ", text)
             for verb, target in (("quota", "agentik harness band"),
                                  ("tasks", "agentik decisions rows"),
                                  ("message", "agentik session line"),
                                  ("check-queue", "agentik session gate"),
                                  ("batch-merge", "agentik session gate train")):
-                hits = [ln for ln in lines if re.search(r"\b%s\b" % re.escape(verb), ln)
-                        and ("runs " + target) in ln]
+                hits = re.findall(r"[ /]%s runs %s(?= |$)" % (re.escape(verb), re.escape(target)), flat)
                 self.assertEqual(len(hits), 1, (verb, text))
 
     def test_readme_lists_each_alias(self):

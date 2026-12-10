@@ -63,6 +63,11 @@ EXEC_ALIASES = {
     "batch-merge": ("session", ("gate", "train")),
 }
 
+# Row mh1b R3: each standard-term verb and the command it runs, for the help index.
+ALIAS_RUNS = [("quota", "agentik harness band")] + [
+    (verb, " ".join(("agentik", tool) + words)) for verb, (tool, words) in EXEC_ALIASES.items()
+]
+
 SUITE_VERB_SUMMARIES = {
     "setup": "bootstrap plugins, launchers, and host targets across installed hosts",
     "update": "bring installed plugins, launchers, and host targets current",

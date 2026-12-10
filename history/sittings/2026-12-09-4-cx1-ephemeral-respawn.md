@@ -20,6 +20,7 @@
 
 ## Handover
 - open by level: S3 review of fix 1; F3 goes to the observer at the landing, F7 needs nothing
+- Version 0.4.1 after fix 1: plugin-version-check reads any plugin/ change after the commit that set 0.4.0 as red, and the harness has no stamp target. The landing may renumber it.
 - The notice under an explicit false no longer asks for a missing charter: it is passive wherever `evaluate_stop_handover` returns `opt-out`, charter or not.
 - decide, owner: the observer's session (consumer: `unspawned_line` in the observer's verdict). It builds its own `Read <path> and continue`; it should print the meter's `fallback_command` when that is a string.
 - The page is named `2026-12-09-4-cx1-ephemeral-respawn.md`, after rows hw1-harness-wish and cw1b-suite-in-harness, which work beside this one.
@@ -31,7 +32,7 @@
 - none
 
 ## Next act
-Review 2 of this row; then the landing at 0.4.0 (above main's, or the next minor if main has moved).
+Review 2 of this row; then the landing at 0.4.1 (above main's, or the next minor if main has moved).
 
 ## Exit
 closed: R1 to R4 and fix 1 (F1, F2, F4 to F6) built; the full check queued through the gate

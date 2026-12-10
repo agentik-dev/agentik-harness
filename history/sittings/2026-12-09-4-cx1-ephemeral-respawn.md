@@ -12,7 +12,7 @@
 - [x] the sitting's page written at open: this file; the packet `design/packets/cx1-ephemeral-respawn.md`
 - [x] R1: the interactive paste line's `-i` is the successor's `initial_prompt`
 - [x] R2: the fallback by mode; `HTTPException` caught
-- [ ] R3: `auto_handover_interactive: true` by default; `bare-interactive` gone
+- [x] R3: `auto_handover_interactive: true` by default; `bare-interactive` gone
 - [ ] R4: version 0.4.0; one HANDOFF row
 - [ ] tests red at the pin and green; doclint, hygiene clean; the full check queued through the gate
 
@@ -27,7 +27,7 @@
 - none
 
 ## Next act
-R3: `auto_handover_interactive: true` by default; the passive notice only under an explicit false.
+R4: version 0.4.0 and the HANDOFF row.
 
 ## Exit
 open

@@ -127,7 +127,6 @@ class StopHandoverTest(HookHandoverBase):
             ("latched", {"handover_state": "completed", "successor_cid": SUCC}, {}),
             ("latched", {"successor_cid": SUCC}, {}),
             ("swarm-active", {"swarm_active": True, "swarm_worker_names": ["w"]}, {}),
-            ("bare-interactive", {}, {}),
         ]
         for idx, (why, meter_over, payload_over) in enumerate(cases):
             with self.subTest(why=why, idx=idx):
@@ -194,16 +193,16 @@ class StopHandoverTest(HookHandoverBase):
                          os.path.join(sdir, "2026-12-06-10.md"))
         self.seed()
         charter = os.path.join(sdir, "2026-12-06-10.md")
-        # Bare interactive tab with a charter on disk still blocks auto-handover
+        # A tab with no wrapper and a charter on disk hands over through the charter (design/46 4.1a)
         self.assertEqual(
             evaluate_stop_handover(
                 self.stop_payload(), read_meter(CID), DEFAULT_PREFERENCES["context"], env={}, charter=charter
             ),
-            (False, "bare-interactive"),
+            (True, "respawn"),
         )
-        self.assertEqual(self.stop()["decision"], "stop")
-        with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
-            reason = self.stop()["reason"]
+        resp = self.stop()
+        self.assertEqual(resp["decision"], "continue")
+        reason = resp["reason"]
         self.assertIn("Update the sitting charter `%s`" % charter, reason)
         self.assertIn("respawn --charter %s --mode interactive" % charter, reason)
 
@@ -237,27 +236,52 @@ class StopHandoverTest(HookHandoverBase):
         self.seed("conv-loop2", session_mode="unattended")
         self.assertEqual(self.stop("conv-loop2")["decision"], "stop")
 
-    def test_bare_interactive_tab_stops_quietly_and_shows_banner_hint(self):
+    HINT = (
+        "At 350k ceiling: finish current step, then run 'agentik harness respawn "
+        "--ephemeral' or start a fresh 'agentik harness session'."
+    )
+
+    def test_bare_interactive_tab_hands_over_once_by_default(self):
+        self.assertIs(DEFAULT_PREFERENCES["context"]["auto_handover_interactive"], True)
+        self.seed()
+        for cfg in ({}, {"auto_handover_interactive": None}, DEFAULT_PREFERENCES["context"]):
+            self.assertEqual(
+                evaluate_stop_handover(self.stop_payload(), read_meter(CID), cfg, env={}, charter=None),
+                (True, "respawn"),
+            )
+        for ev in ("SessionStart", "PreInvocation"):
+            resp = handle_hook_event(ev, {"conversationId": CID, "cwd": self.repo}, host="agy")
+            self.assertNotIn(self.HINT, json.dumps(resp), ev)
+            self.assertIn("the Stop hook hands over automatically", json.dumps(resp), ev)
+        first = self.stop()
+        self.assertEqual(first["decision"], "continue")
+        self.assertIn("Run `agentik harness respawn --ephemeral --mode interactive`.", first["reason"])
+        self.assertTrue(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
+        self.assertEqual(self.stop()["decision"], "stop")
+
+    def test_opt_out_tab_stops_quietly_and_shows_banner_hint(self):
+        self.write_config("context:\n  auto_handover_interactive: false\n")
         self.seed()
         self.assertEqual(
-            evaluate_stop_handover(self.stop_payload(), read_meter(CID), {}, env={}, charter=None),
-            (False, "bare-interactive"),
+            evaluate_stop_handover(
+                self.stop_payload(), read_meter(CID), {"auto_handover_interactive": False}, env={}, charter=None
+            ),
+            (False, "opt-out"),
         )
         self.assertEqual(self.stop()["decision"], "stop")
         self.assertFalse(os.path.exists(os.path.join(session_dir(CID), "handover.latch")))
 
-        hint = (
-            "At 350k ceiling: finish current step, then run 'agentik harness respawn "
-            "--ephemeral' or start a fresh 'agentik harness session'."
-        )
         for ev in ("SessionStart", "PreInvocation"):
             resp = handle_hook_event(ev, {"conversationId": CID, "cwd": self.repo}, host="agy")
             md = resp["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-            self.assertIn(hint, md, ev)
+            self.assertIn(self.HINT, md, ev)
+        self.assertIn("`context.auto_handover_interactive: false`", json.dumps(self.pre_invocation()))
 
+        # The wrapper changes only the /exit text and the paste line, never whether Stop hands over.
         with mock.patch.dict(os.environ, {"AGENTIK_INTERACTIVE_WRAPPER": "1"}):
+            self.assertEqual(self.stop()["decision"], "stop")
             wrapped_md = self.pre_invocation()["injectSteps"][0]["systemMessage"]["metadata"]["user_markdown"]
-            self.assertNotIn(hint, wrapped_md)
+            self.assertIn(self.HINT, wrapped_md)
 
 
 class SwarmWaveGuardTest(HookHandoverBase):

@@ -220,12 +220,18 @@ def _is_child_conversation(cid, payload, meter, env=None):
     return False, None
 
 
+def _interactive_opted_out(ctx_cfg):
+    """True only when `context.auto_handover_interactive` is set and false."""
+    val = (ctx_cfg or {}).get("auto_handover_interactive")
+    return val is not None and not val
+
+
 def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     """Apply the `Stop` handover predicates; return `(fire, why)`.
 
     `why` names the first failing predicate (`child-worker`, `below-respawn`,
     `termination`, `not-idle`, `continuation`, `latched`, `swarm-active`,
-    `opt-out`, `bare-interactive`) or, when
+    `opt-out`) or, when
     `fire` is true, the trigger: `respawn`, `wave-boundary` for a `/swarm`
     coordinator whose roster is closed (or whose new wave was refused) past the wave
     cutoff, or `drain-cap` when live workers have outlasted the drain ceiling.
@@ -263,12 +269,10 @@ def evaluate_stop_handover(payload, meter, ctx_cfg, env=None, charter=None):
     mode = _session_mode(env, meter)
     if mode == "unattended" and not ctx_cfg.get("auto_handover_unattended", True):
         return False, "opt-out"
-    if mode == "interactive":
-        if "auto_handover_interactive" in ctx_cfg and ctx_cfg.get("auto_handover_interactive") is not None:
-            if not ctx_cfg.get("auto_handover_interactive"):
-                return False, "opt-out"
-        elif not is_interactive_wrapper(env):
-            return False, "bare-interactive"
+    # Every interactive tab hands over (design/46 4.1a); the wrapper only changes the /exit text
+    # and the paste line. A missing or None key reads as true; only an explicit false opts out.
+    if mode == "interactive" and _interactive_opted_out(ctx_cfg):
+        return False, "opt-out"
     if past_drain:
         return True, "drain-cap"
     return True, ("respawn" if at_respawn else "wave-boundary")
@@ -634,15 +638,13 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 )
             )
     elif mark_name == "RESPAWN" and handover_state == "none" and not swarm_active:
-        bare_interactive = (
+        opted_out = (
             _session_mode(env, ctx_info) == "interactive"
-            and not is_interactive_wrapper(env)
-            and not resolve_handover_target(cwd, ctx_info)
-            and not ctx_cfg.get("auto_handover_interactive")
+            and _interactive_opted_out(ctx_cfg)
         )
         tok_k = int(round(ctx_info.get("estimated_tokens", 0) / 1000.0))
         ceil_k = int(round(ctx_info.get("ceiling_tokens", 350000) / 1000.0))
-        if bare_interactive:
+        if opted_out:
             callout += (
                 "\n\nAt %dk ceiling: finish current step, then run 'agentik harness respawn "
                 "--ephemeral' or start a fresh 'agentik harness session'." % ceil_k
@@ -651,8 +653,9 @@ def _handle_session_or_pre_invocation(event, payload, env=None):
                 "Agentik context meter reached RESPAWN (%dk/%dk tokens). Do not compact: bring the "
                 "sitting charter current (`Done-ness`, `Handover`, `Next act`) or write the out-of-tree "
                 "handover, then run `agentik harness respawn --charter <charter.md>` or "
-                "`agentik harness respawn --ephemeral`; automatic Stop handover is off in bare "
-                "interactive tabs, so run respawn yourself when ready." % (tok_k, ceil_k)
+                "`agentik harness respawn --ephemeral`; automatic Stop handover is off here "
+                "(`context.auto_handover_interactive: false`), so run respawn yourself when ready."
+                % (tok_k, ceil_k)
             )
         else:
             notices.append(

@@ -10,7 +10,7 @@
 
 ## Done-ness
 - [x] the sitting's page written at open: this file; the packet `design/packets/cx1-ephemeral-respawn.md`
-- [ ] R1: the interactive paste line's `-i` is the successor's `initial_prompt`
+- [x] R1: the interactive paste line's `-i` is the successor's `initial_prompt`
 - [ ] R2: the fallback by mode; `HTTPException` caught
 - [ ] R3: `auto_handover_interactive: true` by default; `bare-interactive` gone
 - [ ] R4: version 0.4.0; one HANDOFF row
@@ -27,7 +27,7 @@
 - none
 
 ## Next act
-R1: the interactive paste line.
+R2: the fallback by mode and the HTTPException catch.
 
 ## Exit
 open

@@ -681,11 +681,8 @@ def cmd_respawn(args, out, err):
             fh.write(prompt_text)
         os.chmod(ip_path, 0o600)
 
-    attach_prompt = (
-        "Read %s and orient (3-line summary, wait for instruction)." % source_path
-        if mode == "interactive"
-        else None
-    )
+    # The paste line's -i is the very orient-and-park prompt the successor's meter holds.
+    attach_prompt = prompt_text if mode == "interactive" else None
     attach = _attach_command(repo, new_cid, initial_prompt=attach_prompt)
     if args.json:
         doc = dict(plan)

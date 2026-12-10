@@ -182,11 +182,6 @@ class RespawnHandoverTest(HarnessBase):
             rc, out, err = self.run_cli("respawn", "--ephemeral")
         self.assertEqual(rc, 0, err)
         self.assertIn("respawn: started interactive successor %s" % SUCC, out)
-        expected_orient = "Read %s and orient (3-line summary, wait for instruction)." % path
-        self.assertIn(
-            "\n    cd %s && agy -r %s -i %s\n" % (self.repo, SUCC, shlex.quote(expected_orient)),
-            out,
-        )
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
 
         create = fake.by_method("CreateConversation")[0]
@@ -219,6 +214,27 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(stat.S_IMODE(os.stat(ip_path).st_mode), 0o600)
         with open(ip_path, encoding="utf-8") as fh:
             self.assertEqual(fh.read(), succ["initial_prompt"])
+        # R1: the paste line's -i is exactly the successor's orient-and-park prompt
+        expected = "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(succ["initial_prompt"]))
+        self.assertIn("\n    %s\n" % expected, out)
+        self.assertIn("Make zero file edits and start zero helpers.", succ["initial_prompt"])
+        self.assertIn(shlex.quote(succ["initial_prompt"]), out)
+        self.assertNotIn("and orient (3-line summary", out)
+
+    def test_ephemeral_interactive_json_attach_command_carries_initial_prompt(self):
+        self.live_env()
+        self.write_handover()
+        with mock.patch.object(cc, "call_conversation_service", FakeLS()):
+            rc, out, err = self.run_cli("respawn", "--ephemeral", "--json")
+        self.assertEqual(rc, 0, err)
+        doc = json.loads(out)
+        prompt = read_meter(SUCC)["initial_prompt"]
+        self.assertEqual(doc["initial_prompt"], prompt)
+        self.assertEqual(
+            doc["attach_command"],
+            "cd %s && agy -r %s -i %s" % (self.repo, SUCC, shlex.quote(prompt)),
+        )
+        self.assertIn("Make zero file edits and start zero helpers.", doc["attach_command"])
 
     def test_unattended_charter_live_archives_and_reports_json(self):
         self.live_env()

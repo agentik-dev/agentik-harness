@@ -286,6 +286,7 @@ _SYNC_STATE = {
     "skipped": "note",
     "preserved_custom": "warn",
     "unreadable": "fail",
+    "error": "fail",
 }
 
 
@@ -307,7 +308,7 @@ def cmd_sync(args, out, err):
     states = [_sync_state(a["status"], check) for a in actions]
     if args.json:
         t.json(res)
-        return term.grade_exit(states) if check else 0
+        return term.grade_exit(states)  # review 1 F2: --json never changes the exit code
     if not actions:
         t.empty_section("sync")
         return 0

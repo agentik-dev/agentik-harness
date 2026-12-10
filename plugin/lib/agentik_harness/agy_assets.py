@@ -21,6 +21,78 @@ LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width=
 """
 
 
+# The three skills the auggie command files share with the agy plugin (row hw1 n10: read
+# without rendering the whole plugin set).
+
+_DECISIONS_SKILL = """---
+name: decisions
+description: Consult DECISIONS.md, draft owner questions in project vocabulary, present Antigravity ask_question batches, record answers, and dual-render CLAUDE.md and AGENTS.md.
+---
+
+# Agentik Decisions (Antigravity)
+
+1. **Read before changing a decided area.** Run `agentik decisions show <N>` or `agentik decisions show --area <name>` before modifying architecture, workflows, or guarded files. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
+2. **Drafting an owner question.** When an architectural or irreversible choice arises, draft it with `agentik decisions new --title T --stands S --choice C --option "Label: Effect" ... --recommend R`. Ensure every line passes `agentik harness vocabulary check OPEN-QUESTIONS.md` with zero bare row codes and zero em-dashes.
+3. **Asking interactively in Antigravity.** Run `agentik harness ask --format agy` to produce `ask_question` batches (up to 4 questions per call, `(Recommended)` prefix on the first option). Pass each batch directly to Antigravity's `ask_question` tool.
+4. **Recording answers and dual rendering.** Record each owner answer via `agentik decisions answer <N> (--pick L | --other T) --source "owner sitting" ...`, then run `agentik harness render --agents-md` so both `CLAUDE.md` and `AGENTS.md` stay synchronized.
+"""
+
+_SESSION_SKILL = """---
+name: session
+description: Manage Agentik session handoffs, status bar context metering under the 350K ceiling, and in-tab RESPAWN reattachment via agentik harness session.
+---
+
+# Agentik Session & Context Management
+
+1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. Use `--profile <name>` (on Claude Code, passes `--profile <name>` to `agentik-session run`), `-m`/`--model <model>`, `-i`/`--prompt <prompt>`, and `--park` (for `orchestrator-opus` / `orchestrator`, summarizes the current branch and `HANDOFF.md` and waits at the prompt instead of auto-executing `Next act`):
+   ```sh
+   agentik harness session
+   agentik harness session --host claude --profile orchestrator-opus --park
+   agentik harness session --host agy --model pro
+   ```
+   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
+2. **Non-interactive tasks and live monitoring.** Run one-shot tasks across subscription, API, or local lanes with `agentik harness exec`, and monitor all active sessions and quota windows with `agentik observer`:
+   ```sh
+   agentik harness exec --host claude --model opus -- "<prompt>"
+   agentik observer watch
+   agentik observer inspect
+   ```
+3. **One Designer/Coordinator per project tree.** Keep one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), delegating parallel implementation tasks to child `/swarm` workers or a `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs in the same tree.
+4. **Keep Coordinator turns thin (`< 3K` tokens).** Delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- make check`) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words so Coordinator turns stay below `3,000` tokens.
+5. **Maintain a concise session handoff.** Open structured sessions with `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) covering `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`, and check `agentik harness band` against the active spec and task list (`HANDOFF.md`).
+6. **Rotate cleanly without compaction.** At `CHECKPOINT` (280K tokens), finish the active task cleanly and refresh the session handoff. At `RESPAWN` (315K tokens), the `Stop` hook runs one latched handoff turn: cancel open `schedule` timers, commit any tracked handoff file by explicit path, and run:
+   ```sh
+   agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
+   ```
+   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops).
+"""
+
+_CLI_UX_SKILL = """---
+name: cli-ux
+description: Design, scaffold, and verify modern CLI surfaces in Go (cli-base), Python (agentik_term), and POSIX sh under the Cross-Project CLI Style Guide.
+---
+
+# Cross-Project CLI Style Guide (`cli-ux`)
+
+Use this skill whenever building or modifying any CLI verb, flag, prompt, table, live progress region, or refusal message (`docs/CLI-STYLE-GUIDE.md` in `agentik-commons`):
+
+1. **Shared runtimes and scaffolding.**
+   - Go (`1.27+`, stdlib only): use `github.com/agentik-dev/cli-base` (`term`, `render`, `live`, `prompt`, `cli`, `buildinfo`, `cliguard`, `clitest`). Scaffold new CLIs with `go run github.com/agentik-dev/cli-base/cmd/cli-new@latest init <name> --module <mod> --env-prefix <PFX>` and preview scenes with `clidemo --static --width=80`.
+   - Python (`3.9+`, stdlib only): use `from agentik_term import term` (`choose_mode`, `reading`, `empty_section`, `refusal_card`, `table`, `json`).
+   - POSIX `sh` (`< 120` lines): thin escape-free front doors only (`bin/agentik`).
+2. **Truth, streams, and exit codes (`0 / 1 / 2 / 3`).**
+   - `unknown` is never a pass: render `?` in distinct violet `TokenUnknown`, never spin or shimmer `unknown` rows, and exit `3` (`Fail` `1` outranks `Unknown` `3`; `2` is usage/tool refusal).
+   - `--json` emits clean UTF-8 JSON on `stdout` and never changes the exit code. Answer `--help` and `version` with zero network/socket I/O. Resolve knobs as `flag > $ENV > default`.
+3. **Palette, degraded matrix, and motion.**
+   - Route every glyph through `Glyphs.For(m)` / `glyphs_for(m)` (6 sealed marks `✓/+`, `✗/x`, `!/!`, `?/?`, `·/.`, `→/>`, lights `●/○`, cursor `❯/>`, 10-frame Braille spinner, `━/─` bars, and `─`, `│`, `├─`, `└─` chrome). Zero emoji and zero `U+2014` em-dashes.
+   - Degrade `ColorTrue` -> `Color256` -> `Color16` -> `ColorNone` (`Visible(Screen) == NO_COLOR` byte-for-byte). Stop redraws/spinners/shimmer on pipes, `--plain`, `TERM=dumb`, `CI`, and `--accessible` / `*_ACCESSIBLE` / `CLI_ACCESSIBLE`.
+   - Keep standard verbs scrollback-only (never `\\033[?1049h`), bracket live redraws in DEC Mode 2026 (`\\033[?2026h`..`\\033[?2026l`), restore `\\033[?25h` on signals, and draw bars strictly on bounded totals.
+4. **Copy-safety, confirmations, and gates.**
+   - Render `Screen` refusals with a red left `│` rail, zero right border, and standalone unprefixed `    <cmd>` lines so triple-click copies cleanly. Gate destructive writes behind `/dev/tty` target-name confirmation (`ConfirmWriteTTY`, no `-y` bypass).
+   - Verify `cliguard` + `clitest` (Go), `scripts/screenlines check`, and `scripts/hygiene` pass before committing.
+"""
+
+
 def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
     """Return `{rel_path: content}` for `~/.gemini/config/plugins/agentik-agy/`."""
     ctx = prefs.get("context") or {}
@@ -132,18 +204,7 @@ def render_agy_plugin_files(prefs, launcher_cmd="~/.local/bin/agentik-harness"):
         int(pacing.get("reset_buffer_seconds", 60)),
     )
 
-    decisions_skill = """---
-name: decisions
-description: Consult DECISIONS.md, draft owner questions in project vocabulary, present Antigravity ask_question batches, record answers, and dual-render CLAUDE.md and AGENTS.md.
----
-
-# Agentik Decisions (Antigravity)
-
-1. **Read before changing a decided area.** Run `agentik decisions show <N>` or `agentik decisions show --area <name>` before modifying architecture, workflows, or guarded files. Never edit `DECISIONS.md`, `CLAUDE.md`, or `AGENTS.md` directly.
-2. **Drafting an owner question.** When an architectural or irreversible choice arises, draft it with `agentik decisions new --title T --stands S --choice C --option "Label: Effect" ... --recommend R`. Ensure every line passes `agentik harness vocabulary check OPEN-QUESTIONS.md` with zero bare row codes and zero em-dashes.
-3. **Asking interactively in Antigravity.** Run `agentik harness ask --format agy` to produce `ask_question` batches (up to 4 questions per call, `(Recommended)` prefix on the first option). Pass each batch directly to Antigravity's `ask_question` tool.
-4. **Recording answers and dual rendering.** Record each owner answer via `agentik decisions answer <N> (--pick L | --other T) --source "owner sitting" ...`, then run `agentik harness render --agents-md` so both `CLAUDE.md` and `AGENTS.md` stay synchronized.
-"""
+    decisions_skill = _DECISIONS_SKILL
 
     respeak_skill = """---
 name: respeak
@@ -161,35 +222,7 @@ description: Enforce the owner's narrative register and project vocabulary (.age
 3. **Headless narrative renders.** When rendering a README or report through `respeak-render.sh` under Antigravity, set `RESPEAK_RUNNER=agy`.
 """
 
-    session_skill = """---
-name: session
-description: Manage Agentik session handoffs, status bar context metering under the 350K ceiling, and in-tab RESPAWN reattachment via agentik harness session.
----
-
-# Agentik Session & Context Management
-
-1. **Launch in-tab with `agentik harness session`.** Start interactive sessions via `agentik harness session [flags]` (configured through `defaults.host` in `~/.config/agentik/config.yaml` or `.agentik/config.yaml`, `$AGENTIK_HOST`, or `--host agy|claude|auggie`) so the status bar tracks context and quota in real time. Use `--profile <name>` (on Claude Code, passes `--profile <name>` to `agentik-session run`), `-m`/`--model <model>`, `-i`/`--prompt <prompt>`, and `--park` (for `orchestrator-opus` / `orchestrator`, summarizes the current branch and `HANDOFF.md` and waits at the prompt instead of auto-executing `Next act`):
-   ```sh
-   agentik harness session
-   agentik harness session --host claude --profile orchestrator-opus --park
-   agentik harness session --host agy --model pro
-   ```
-   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>` in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the `cd <repo> && agy -r <successor_cid>` command printed by the banner.
-2. **Non-interactive tasks and live monitoring.** Run one-shot tasks across subscription, API, or local lanes with `agentik harness exec`, and monitor all active sessions and quota windows with `agentik observer`:
-   ```sh
-   agentik harness exec --host claude --model opus -- "<prompt>"
-   agentik observer watch
-   agentik observer inspect
-   ```
-3. **One Designer/Coordinator per project tree.** Keep one top-level Designer/Planner or Coordinator session per project tree (for example, one Coordinator for `agentik` and another for a separate project tree), delegating parallel implementation tasks to child `/swarm` workers or a `run_workflow` pipeline rather than opening competing uncoordinated peer build tabs in the same tree.
-4. **Keep Coordinator turns thin (`< 3K` tokens).** Delegate large file reads, multi-file diffs, and test queue runs (`agentik harness run-bounded -- make check`) to workers or subagents, read `/swarm` boards strictly via `since=<last_seen_seq>`, and cap worker hand-backs under `250` words so Coordinator turns stay below `3,000` tokens.
-5. **Maintain a concise session handoff.** Open structured sessions with `history/sittings/<YYYY-MM-DD>-<n>.md` (< 4,096 B) covering `Done-ness`, `Handover`, `Waits on the owner`, and `Next act`, and check `agentik harness band` against the active spec and task list (`HANDOFF.md`).
-6. **Rotate cleanly without compaction.** At `CHECKPOINT` (280K tokens), finish the active task cleanly and refresh the session handoff. At `RESPAWN` (315K tokens), the `Stop` hook runs one latched handoff turn: cancel open `schedule` timers, commit any tracked handoff file by explicit path, and run:
-   ```sh
-   agentik harness respawn --charter history/sittings/<YYYY-MM-DD>-<n>.md --mode interactive
-   ```
-   When no tracked handoff file exists, write `$XDG_STATE_HOME/agentik-harness/sessions/<cid>/handover.md` (`## Goal`, `## Completed`, `## Working tree and branches`, `## Next act`, under 4,096 B) and run `agentik harness respawn --ephemeral` (`--mode unattended` for autonomous loops).
-"""
+    session_skill = _SESSION_SKILL
 
     unattended_skill = """---
 name: unattended
@@ -210,30 +243,7 @@ Use this skill when running a multi-hour or multi-day unattended session:
    - `reserve`: launch zero subagents; commit clean state by explicit path, update the session handoff, call `schedule(DurationSeconds=<sleep_seconds>, Prompt="Quota window reset: run agentik harness band --refresh and resume Next act")`, and end your turn so zero tokens are spent until reset.
 """
 
-    cli_ux_skill = """---
-name: cli-ux
-description: Design, scaffold, and verify modern CLI surfaces in Go (cli-base), Python (agentik_term), and POSIX sh under the Cross-Project CLI Style Guide.
----
-
-# Cross-Project CLI Style Guide (`cli-ux`)
-
-Use this skill whenever building or modifying any CLI verb, flag, prompt, table, live progress region, or refusal message (`docs/CLI-STYLE-GUIDE.md` in `agentik-commons`):
-
-1. **Shared runtimes and scaffolding.**
-   - Go (`1.27+`, stdlib only): use `github.com/agentik-dev/cli-base` (`term`, `render`, `live`, `prompt`, `cli`, `buildinfo`, `cliguard`, `clitest`). Scaffold new CLIs with `go run github.com/agentik-dev/cli-base/cmd/cli-new@latest init <name> --module <mod> --env-prefix <PFX>` and preview scenes with `clidemo --static --width=80`.
-   - Python (`3.9+`, stdlib only): use `from agentik_term import term` (`choose_mode`, `reading`, `empty_section`, `refusal_card`, `table`, `json`).
-   - POSIX `sh` (`< 120` lines): thin escape-free front doors only (`bin/agentik`).
-2. **Truth, streams, and exit codes (`0 / 1 / 2 / 3`).**
-   - `unknown` is never a pass: render `?` in distinct violet `TokenUnknown`, never spin or shimmer `unknown` rows, and exit `3` (`Fail` `1` outranks `Unknown` `3`; `2` is usage/tool refusal).
-   - `--json` emits clean UTF-8 JSON on `stdout` and never changes the exit code. Answer `--help` and `version` with zero network/socket I/O. Resolve knobs as `flag > $ENV > default`.
-3. **Palette, degraded matrix, and motion.**
-   - Route every glyph through `Glyphs.For(m)` / `glyphs_for(m)` (6 sealed marks `✓/+`, `✗/x`, `!/!`, `?/?`, `·/.`, `→/>`, lights `●/○`, cursor `❯/>`, 10-frame Braille spinner, `━/─` bars, and `─`, `│`, `├─`, `└─` chrome). Zero emoji and zero `U+2014` em-dashes.
-   - Degrade `ColorTrue` -> `Color256` -> `Color16` -> `ColorNone` (`Visible(Screen) == NO_COLOR` byte-for-byte). Stop redraws/spinners/shimmer on pipes, `--plain`, `TERM=dumb`, `CI`, and `--accessible` / `*_ACCESSIBLE` / `CLI_ACCESSIBLE`.
-   - Keep standard verbs scrollback-only (never `\\033[?1049h`), bracket live redraws in DEC Mode 2026 (`\\033[?2026h`..`\\033[?2026l`), restore `\\033[?25h` on signals, and draw bars strictly on bounded totals.
-4. **Copy-safety, confirmations, and gates.**
-   - Render `Screen` refusals with a red left `│` rail, zero right border, and standalone unprefixed `    <cmd>` lines so triple-click copies cleanly. Gate destructive writes behind `/dev/tty` target-name confirmation (`ConfirmWriteTTY`, no `-y` bypass).
-   - Verify `cliguard` + `clitest` (Go), `scripts/screenlines check`, and `scripts/hygiene` pass before committing.
-"""
+    cli_ux_skill = _CLI_UX_SKILL
 
     orchestrate_py = '''"""Antigravity `run_workflow` helper for paced serial Agentik packet execution.
 
@@ -322,23 +332,47 @@ return json.dumps({"completed": completed, "halted": halted}, indent=2)
 
 AUGGIE_COMMANDS = ("cli-ux", "decisions", "session")
 
+_AUGGIE_SKILLS = {"cli-ux": _CLI_UX_SKILL, "decisions": _DECISIONS_SKILL, "session": _SESSION_SKILL}
+
+# Row hw1 n4: Antigravity-only text the auggie copies drop, as (old, new) pairs per skill.
+_AUGGIE_EDITS = {
+    "decisions": (
+        ("present Antigravity ask_question batches, ", ""),
+        ("# Agentik Decisions (Antigravity)", "# Agentik Decisions"),
+        ("3. **Asking interactively in Antigravity.** Run `agentik harness ask --format agy` to produce"
+         " `ask_question` batches (up to 4 questions per call, `(Recommended)` prefix on the first"
+         " option). Pass each batch directly to Antigravity's `ask_question` tool.\n", ""),
+        ("4. **Recording answers", "3. **Recording answers"),
+    ),
+    "session": (
+        ("   On Antigravity, any `315K` `RESPAWN` handoff re-attaches automatically to `agy -r <successor_cid>`"
+         " in the same terminal tab when you type `/exit` (or `Ctrl+D` twice; `--auto-rotate` switches after"
+         " 30 s idle, and `--exec` replaces the wrapper process via `execvp`). On Claude Code, `agentik harness"
+         " session` delegates to `agentik-session run` or `claude`. In an unwrapped `agy` tab, paste the"
+         " `cd <repo> && agy -r <successor_cid>` command printed by the banner.\n", ""),
+    ),
+}
+
 
 def auggie_command_files(prefs):
     """Portable `.augment/commands/agentik-<name>.md` slash commands from the shared skill set.
 
-    Each is the skill's body under a front matter holding only `description`, which Auggie reads.
+    Each is the skill's body under a front matter holding only `description`, which Auggie reads,
+    with the Antigravity-only lines dropped. The skills hold no preference, so `prefs` is unread.
     """
-    rendered = render_agy_plugin_files(prefs)
     files = {}
     for name in AUGGIE_COMMANDS:
-        text = rendered["skills/%s/SKILL.md" % name]
+        text = _AUGGIE_SKILLS[name]
+        for old, new in _AUGGIE_EDITS.get(name, ()):
+            if old not in text:
+                raise ValueError("auggie command %s: the skill no longer holds %r" % (name, old[:40]))
+            text = text.replace(old, new, 1)
         _, head, body = text.split("---", 2)
         description = ""
         for line in head.splitlines():
             if line.startswith("description:"):
                 description = line[len("description:"):].strip()
-        body = body.lstrip("\n").replace("# Agentik Decisions (Antigravity)", "# Agentik Decisions", 1)
-        files["agentik-%s.md" % name] = "---\ndescription: %s\n---\n\n%s" % (description, body)
+        files["agentik-%s.md" % name] = "---\ndescription: %s\n---\n\n%s" % (description, body.lstrip("\n"))
     return files
 
 

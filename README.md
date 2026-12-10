@@ -30,7 +30,7 @@ You keep starting each host the native way. `agentik harness sync` translates on
 | --- | --- | --- | --- |
 | Claude Code (`claude`) | `claude` or `agentik session start` / `run` as before | `session@agentik`, `decisions@agentik`, `respeak@agentik`, `observer@agentik`, `agents@agentik` | Preserves your installed Claude setup, wires the unified single-line `statusLine` bar into `~/.claude/settings.json`, and shares `~/.config/agentik/preferences.yaml`, `.agentik/vocabulary.yaml`, and dual-rendered `CLAUDE.md` + `AGENTS.md` |
 | Antigravity (`agy`) | `agentik harness session` (in-tab `RESPAWN`), `agy`, or the editor | `~/.gemini/config/plugins/agentik-agy/` (`plugin.json`, root `hooks.json`, `rules/AGENTS.md`, five skills) | Hook dispatcher (`hook`), unified single-line `statusline`, live 5h/weekly quota pacing (`band`), 350K context metering, `ask --format agy`, and non-compacting charter `respawn` |
-| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
+| Auggie (`auggie`) | `auggie` directly in the repository | `AGENTS.md`, `.augment/rules/agentik.md`, `.augment/commands/agentik-*.md`, and `~/.augment/settings.json` | Compiles `<2 KB` `auggie_work` rules, wires zero-token single-line status hooks (`SessionStart`, `UserPromptSubmit`, `Stop`) and edit guards (`PreToolUse`), and meters the 140K context ceiling |
 
 Nothing requires two hosts to run in the same checkout at the same time.
 All three hosts read the same `DECISIONS.md`, `HANDOFF.md`, `NICE_TO_HAVE.md`, `OPEN-QUESTIONS.md`, `history/sittings/`, and `.agentik/vocabulary.yaml`. A sitting started in Claude Code hands off cleanly to Antigravity or Auggie on the next turn.
@@ -62,7 +62,7 @@ Both top-level `agentik <verb>` (for suite control-plane verbs) and `agentik har
 | `inbox [REPO...] [N...] \| inbox answer REPO N --pick L\|--say T` | aggregates open owner questions, charter waits, and backlog handoffs across checkouts | delegates `inbox answer` to `reply` |
 | `issue / issues / send / scrub` | drafts, scrubs, inspects, and sends privacy-checked public issue reports from a terminal | `issues/` state folder on draft/send; `scrub` writes nothing |
 | `init --kind hq DIR \| records [DIR] \| completion zsh\|bash` | initializes a fresh `hq` repository, resolves `agentik.records/1`, or prints shell tab-completion | `init` writes `DIR` (unless `--dry-run`); `records` and `completion` write nothing |
-| `sync [--host agy\|claude\|auggie\|all] [--plugin-dir DIR] [--dry-run] [REPO...]` | compiles merged preferences into `agentik-agy`, `.augment/rules/agentik.md`, and dual-rendered `AGENTS.md` | target plugin/rule files and `AGENTS.md` (unless `--dry-run`) |
+| `sync [--host agy\|claude\|auggie\|all] [--plugin-dir DIR] [--dry-run] [--check] [REPO...]` | compiles merged preferences into `agentik-agy`, `.augment/rules/agentik.md`, `.augment/commands/`, and dual-rendered `AGENTS.md`; `--check` writes nothing and exits `1` when a target would change or fails | target plugin/rule/command files and `AGENTS.md` (unless `--dry-run` or `--check`) |
 | `band [--repo DIR] [--model M] [--host H] [--refresh] [--json]` | reads cached `agy usage --json` (180 s TTL) and session `meter.json`, selects the active `gemini` or `claude` (`3p`) quota bucket, and prints the one-line status banner | `agy-usage.json` when refreshed |
 | `quota [--repo DIR] [--model M] [--host H] [--refresh] [--json]` | runs `agentik harness band` with the same flags, output and exit codes; `quota` is the standard term for `band` | as `band` |
 | `tasks [ARGS...]` | runs `agentik decisions rows [ARGS...]`, every argument (`--help` included) passed through and the exit code the target's | nothing itself |
@@ -94,7 +94,7 @@ One example per common workflow:
 
 ```sh
 agentik harness sync --host agy /opt/work/my-repo    # sync agentik-agy and dual-render AGENTS.md
-agentik harness sync --host auggie --dry-run .       # preview .augment/rules/agentik.md and AGENTS.md
+agentik harness sync --host auggie --dry-run .       # preview .augment/rules/agentik.md, .augment/commands/ and AGENTS.md
 agentik harness band --refresh                       # refresh 5h/weekly quota and print the banner
 agentik harness vocabulary check OPEN-QUESTIONS.md   # catch retired words and bare row ids in 0 tokens
 agentik harness ask --format agy                     # emit Antigravity ask_question JSON batches
@@ -174,7 +174,7 @@ On 1M Antigravity context windows, `agentik-harness` enforces a `350,000`-token 
 - `rules/AGENTS.md`: the concise operating contract compiled from your active `preferences.yaml` numbers.
 - `skills/{cli-ux,decisions,respeak,session,unattended}/SKILL.md` and `skills/unattended/scripts/orchestrate.py`: progressive-disclosure runbooks plus a `run_workflow` script that checks `agentik-harness band --json --refresh` before each packet.
 
-For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md`, keeping the generated block synchronized and listed in `.claude/edit-gates`. Under `--host auggie`, it writes `.augment/rules/agentik.md`.
+For repositories with a `DECISIONS.md`, `sync` also writes `AGENTS.md` beside `CLAUDE.md`, keeping the generated block synchronized and listed in `.claude/edit-gates`. Under `--host auggie`, it writes `.augment/rules/agentik.md` and the `.augment/commands/agentik-*.md` slash commands. The harness owns these files: `sync` rewrites an edited copy.
 
 ## Tests
 

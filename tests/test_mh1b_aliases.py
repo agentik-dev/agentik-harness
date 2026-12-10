@@ -124,7 +124,8 @@ class TestExecAliases(unittest.TestCase):
                 for argv in runs:
                     proc = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
                     self.assertEqual(proc.returncode, 2, (argv, proc.stdout, proc.stderr))
-                    self.assertIn(fix, proc.stderr, argv)
+                    # row hw1 n11: under a `--json` before the verb the refusal is JSON on stdout
+                    self.assertIn(fix, proc.stdout if words[0] == "--json" else proc.stderr, argv)
                     self.assertNotIn("not a verb", proc.stdout + proc.stderr)
 
     def test_target_flags_after_the_verb_are_untouched(self):

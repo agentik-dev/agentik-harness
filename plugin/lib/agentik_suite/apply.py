@@ -260,7 +260,8 @@ def execute(command, env, live=None):
                 live.release()
     finally:
         os.close(fd)
-    lines = [l.strip() for l in data.decode("utf-8", "replace").splitlines() if l.strip()]
+    # a line of escape sequences alone is no line: the last is one with text on screen (n302)
+    lines = [l.strip() for l in data.decode("utf-8", "replace").splitlines() if term.clean(l).strip()]
     return {"exit": None if why else p.returncode, "last": lines[-1] if lines else "",
             "why": why, "wall": wall, "tail": lines[-TAIL:]}
 

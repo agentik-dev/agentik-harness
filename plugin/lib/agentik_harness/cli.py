@@ -310,13 +310,13 @@ def build_parser():
         "exec",
         help=HARNESS_ONLY_SUMMARIES["exec"],
         description=(
-            "Run one prompt in non-interactive mode across subscription (`claude -p` or "
-            "`agy -p`), `api` (`agentik-agents fanout`), or `local` (`agentik-agents local`), "
+            "Run one prompt in non-interactive mode across subscription (`claude -p`, "
+            "`agy -p` or `auggie --print`), `api` (`agentik-agents fanout`), or `local` (`agentik-agents local`), "
             "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
         ),
     )
     p_exec.add_argument(
-        "--host", choices=("auto", "claude", "agy"), default=None,
+        "--host", choices=("auto", "claude", "agy", "auggie"), default=None,
         help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
     )
     p_exec.add_argument(

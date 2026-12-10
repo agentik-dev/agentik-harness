@@ -233,6 +233,16 @@ def path(nouns):
     return ".".join(nouns)
 
 
+def named(cmd, nouns):
+    """True where `config` takes the first name of `nouns` as a tool here, or none is given: what
+    `offer` asks before it mends a line into `config` (wish-list row n154), the names `do_config`
+    reads and no tool's answer."""
+    name = path(nouns).partition(".")[0]
+    if not nouns or name == "suite":
+        return True
+    return name in [e["name"] for e in Reader(cmd).entries()]
+
+
 def _again(cmd, dotted):
     """`config` as typed with its words as the one path `dotted`, none where it is empty; where
     none was typed (a key gone at a bare `--pick`'s Enter), `dotted` after them. `--pick` is left

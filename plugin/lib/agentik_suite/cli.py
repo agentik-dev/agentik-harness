@@ -424,6 +424,8 @@ class Command:
         if verb == "inbox" and words[1:2] == ["answer"] and not opts["help"]:
             writes = not opts["dry_run"]  # it drives a writer verb (row in5b-inbox-answer R10)
         door = prog.form(self.env, self.tool)[0] != "typed"
+        if words[:1] == ["config"] and not opts["help"] and not config.named(self, words[1:]):
+            return self.say("help", "config")  # no tool's name here: config refuses it (n154)
         if refused(line) or {w.partition("=")[0] for w in line} & set(SKIPS) or flags > typed or writes or \
                 door and not _door_takes(line):
             return self.say("help", verb) if verb and verb != "help" else self.say("help")

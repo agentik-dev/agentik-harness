@@ -129,10 +129,11 @@ def _verbs(answer):
 
 
 def _reads(cmd):
-    """{read: {tool, exe, argv}}: the `status` reads of the tools on PATH by name, from their
-    describe answers (cache and wall: tools.describe_all), the first read of a name winning."""
-    on_path = {e["name"][len("agentik-"):]: e["path"] for e in cmd._on_path()}
+    """{read: {tool, exe, argv}}: the `status` reads of the tools the finder runs by name, on PATH
+    or a plugin's own file (wish-list row n204), from their describe answers (cache and wall:
+    tools.describe_all), the first read of a name winning."""
     own = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
+    on_path = tools.exes(own, cmd._on_path(), cmd.env, cmd.cwd)
     found = {}
     asked = [{"name": n, "exe": on_path[n]} for n in sorted(on_path)
              if n != own and tools.NAME.match(n)]

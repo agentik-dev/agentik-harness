@@ -471,8 +471,9 @@ def compose(cmd, paths, now, ps_text, on_part=None):
 
     own = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
     # the finder's file where it passes PATH's first over, so no file under the root of a plugin
-    # that does not stand is started (row fk2-plan R3)
-    on_path = tools.runs(env, {e["name"][len("agentik-"):]: e["path"] for e in cmd._on_path()}, cwd)
+    # that does not stand is started (row fk2-plan R3); a plugin's own file where none is on PATH
+    # (wish-list row n204)
+    on_path = tools.exes(own, cmd._on_path(), env, cwd)
     srcs, given = [], set()
     jobs, keys = [], {}
     # a tool public.json names with no file that runs: its reads by name, `not installed` once no

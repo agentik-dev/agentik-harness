@@ -490,8 +490,13 @@ def main(argv=None, out=None, err=None, env=None):
             tool, words = EXEC_ALIASES[verb]
             moved = " ".join(shlex.quote(w) for w in ["agentik", "harness", verb] + before + after)
             t = make_term(out=out, err=err, env=env_map)
-            return refuse(t, verb, "%s goes after %s: every word after it reaches agentik %s"
-                          % (" ".join(before), verb, " ".join((tool,) + words)), fix=moved)
+            why = ("%s goes after %s: every word after it reaches agentik %s"  # row hw1 n14: quoted
+                   % (" ".join(shlex.quote(w) for w in before), verb, " ".join((tool,) + words)))
+            if "--json" in before:  # row hw1 n11: the suite's `agentik.usage/1` refusal object
+                t.json({"schema": "agentik.usage/1", "ok": False,
+                        "error": {"code": "usage", "message": why, "remedy": moved}})
+                return 2
+            return refuse(t, verb, why, fix=moved)
         ns = argparse.Namespace(verb=verb, words=after, _env=env, _alias_words=([], after),
                                 _global_flags={})
         return VERBS[verb](ns, out, err)

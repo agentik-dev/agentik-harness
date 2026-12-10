@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 
 from .band import state_dir
@@ -402,6 +403,35 @@ def _build_dispatch(lane, host, prompt, cwd, model, profile, budget_usd, parent_
     return cmd_argv, child_env, env_overrides
 
 
+_BASH_ESCAPES = {"\\": "\\\\", "'": "\\'", "\n": "\\n", "\t": "\\t", "\r": "\\r"}
+
+
+def _shell_word(text):
+    """`shlex.quote`, or bash's `$'...'` where the text holds a character the terminal layer
+    strips or breaks on (row hw1 n8; review 1 F1): a C0 or C1 control, a line or paragraph
+    separator, a direction or zero-width control (Unicode categories Cc, Cf, Zl and Zp).
+
+    The refusal card prints a `fix` line on one line, so such a character would be flattened or
+    dropped and the command printed would not carry the same prompt. Past ASCII the character
+    goes as its UTF-8 bytes in `\\xHH` form, which bash 3.2 and zsh read alike.
+    """
+    if not any(_unprintable(ch) for ch in text):
+        return shlex.quote(text)
+    parts = []
+    for ch in text:
+        if ch in _BASH_ESCAPES:
+            parts.append(_BASH_ESCAPES[ch])
+        elif _unprintable(ch):
+            parts.append("".join("\\x%02x" % byte for byte in bytearray(ch.encode("utf-8"))))
+        else:
+            parts.append(ch)
+    return "$'%s'" % "".join(parts)
+
+
+def _unprintable(ch):
+    return unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+
+
 def _emit_refusal(message, remedy=None, as_json=False, out=None, err=None, term_obj=None):
     if term_obj is not None:
         refuse(term_obj, "exec", message, fix=remedy or "")
@@ -578,7 +608,7 @@ def cmd_exec(args, out, err):
     if lane != "subscription" and explicit_host == "auggie":
         return _emit_refusal(
             "auggie runs on the subscription lane only (cannot use --lane %s)" % lane,
-            remedy="agentik harness exec --host auggie --lane subscription -- %s" % shlex.quote(prompt),
+            remedy="agentik harness exec --host auggie --lane subscription -- %s" % _shell_word(prompt),
             as_json=as_json,
             out=out,
             err=err,
@@ -596,7 +626,7 @@ def cmd_exec(args, out, err):
         if host not in ("claude", "agy", "auggie"):
             return _emit_refusal(
                 "subscription lane supports claude, agy or auggie (resolved host: %s)" % host,
-                remedy="agentik harness exec --host claude -- %s" % shlex.quote(prompt),
+                remedy="agentik harness exec --host claude -- %s" % _shell_word(prompt),
                 as_json=as_json,
                 out=out,
                 err=err,

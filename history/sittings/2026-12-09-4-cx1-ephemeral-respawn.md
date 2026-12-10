@@ -22,6 +22,7 @@
 ## Handover
 - Fix 2: the successor's meter and `initial-prompt.txt` are written before the predecessor's meter, the tag call last; a retry finds a successor the predecessor's meter does not record and records it. An interrupt before the successor's first write lands leaves no local record, the create call's own window, as before.
 - Version 0.4.2 after fix 2, the coordinator's ruling: plugin-version-check reads the plugin files changed after 0.4.1 was set.
+- Phase 2: main b4910b0 merged (the version files kept the branch's line), then 0.4.3 alone in the last commit under plugin/.
 - open by level: no review after fix 2, the gate proves it; F3 goes to the observer at the landing, F7 needs nothing
 - Version 0.4.1 after fix 1: plugin-version-check reads any plugin/ change after the commit that set 0.4.0 as red, and the harness has no stamp target. The landing may renumber it.
 - The notice under an explicit false no longer asks for a missing charter: it is passive wherever `evaluate_stop_handover` returns `opt-out`, charter or not.
@@ -35,7 +36,7 @@
 - none
 
 ## Next act
-The full check of fix 2 (queued after the last commit); then the landing at 0.4.2 (above main's, or the next minor if main has moved).
+The full check of fix 2 (queued after the last commit); then the landing at 0.4.3, merged with main b4910b0 (0.3.5).
 
 ## Exit
 closed: R1 to R4, fix 1 (F1, F2, F4 to F6) and fix 2 (F1, F2 and F3, F6) built; the full check queued through the gate

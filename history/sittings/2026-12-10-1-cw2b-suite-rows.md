@@ -18,7 +18,7 @@
 - [x] the version moves to 0.4.7 on the coordinator's ruling (hw2 0.4.5, cw2a 0.4.6, this row 0.4.7); the full check queued
 - [x] fix round of review 1 (pin `0004a72`, about 40 tool calls): F1, a timed-out close keeps `err.issues.write.timeout`, `1035531`
 - [x] fix round: F2, n344, the undo removes DIR only where this run's rename made it
-- [x] fix round: tests green on 3.12, 3.15 and /usr/bin/python3, lint, doclint and hygiene clean; the check not queued: plugin-version-check is red while the version stays 0.4.7
+- [x] fix round: tests green on 3.12, 3.15 and /usr/bin/python3, lint, doclint and hygiene clean; version 0.4.8 on the coordinator's ruling (cw2a takes 0.4.7), plugin-version-check exit 0; the check queued once
 
 ## Handover
 - A small change (suite entry 17): no packet; the rows and their reasons live in the build's record.
@@ -37,7 +37,7 @@
 - none
 
 ## Next act
-The coordinator rules the version (0.4.8, or one commit that sets 0.4.7 after the fix), then queues the check; review 1's two blocks are built.
+The coordinator reads the fix round's check; review 1's two blocks are built.
 
 ## Exit
-closed: n322, n323, n330, n332, n341 to n347 built with tests; the rest left with reasons; review 1's F1 and F2 fixed; version 0.4.7; the fix round's check waits on the coordinator's version ruling
+closed: n322, n323, n330, n332, n341 to n347 built with tests; the rest left with reasons; review 1's F1 and F2 fixed; version 0.4.8; the fix round's check queued through the gate

@@ -16,6 +16,10 @@ setup: sibling  # root bootstrap entrypoint invoking agentik-harness setup
 AGENTS.md: sibling  # dual-rendered contract naming decisions
 CLAUDE.md: sibling  # rendered contract naming decisions
 DECISIONS.md: sibling  # ledger naming sibling tools
+decisions/*.md: sibling  # the ADR files of the ledger
+decisions/archive/*: sibling  # the earlier ledger file and its answered lines, kept by the import
+decisions/log.jsonl: sibling  # the ledger's log
+.gitattributes: sibling  # the log's merge line names its folder
 HANDOFF.md: sibling  # build order naming sibling tools
 Makefile: sibling  # check and install targets
 NICE_TO_HAVE.md: sibling  # wish list naming sibling tools

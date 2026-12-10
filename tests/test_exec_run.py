@@ -213,6 +213,69 @@ class ExecRunTest(HarnessBase):
         self.assertEqual(recs[1]["parent_sid"], "explicit-parent")
         self.assertEqual(recs[1]["label"], "summarize diff")
 
+    def test_subscription_auggie_runs_print_and_passes_exit_code(self):
+        self.make_stub("auggie")
+        with mock.patch("agentik_harness.exec_run.resolve_script", return_value=None):
+            rc, out, err = self.run_cli(
+                "exec", "--host", "auggie", "--cwd", self.repo, "--model", "sonnet",
+                "--", "review the diff",
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIn("hello from auggie", out)
+
+            with mock.patch.dict(os.environ, {"AGENTIK_HOST": "auggie"}):
+                rc_env, _, err_env = self.run_cli("exec", "--cwd", self.repo, "second")
+                self.assertEqual(rc_env, 0, err_env)
+
+            with mock.patch.dict(os.environ, {"FAKE_MODE": "fail"}):
+                rc_fail, _, _ = self.run_cli(
+                    "exec", "--host", "auggie", "--lane", "subscription", "--cwd", self.repo, "third",
+                )
+                self.assertEqual(rc_fail, 4)
+
+        calls = self.calls()
+        self.assertEqual([c["bin"] for c in calls], ["auggie", "auggie", "auggie"])
+        self.assertEqual(calls[0]["argv"], ["--print", "review the diff", "--model", "sonnet"])
+        self.assertEqual(calls[1]["argv"], ["--print", "second"])
+        self.assertEqual(os.path.realpath(calls[0]["cwd"]), os.path.realpath(self.repo))
+
+        recs = self.read_run_records()
+        self.assertEqual(len(recs), 3)
+        for rec in recs:
+            self.assertEqual(rec["schema"], RUN_SCHEMA)
+            self.assertEqual(rec["host"], "auggie")
+            self.assertEqual(rec["lane"], "subscription")
+        by_label = {r["label"]: r for r in recs}
+        self.assertEqual(by_label["review the diff"]["state"], "done")
+        self.assertEqual(by_label["review the diff"]["exit_code"], 0)
+        self.assertEqual(by_label["review the diff"]["model"], "sonnet")
+        self.assertEqual(by_label["third"]["state"], "failed")
+        self.assertEqual(by_label["third"]["exit_code"], 4)
+
+    def test_auggie_refused_off_subscription_and_missing_binary_exits_127(self):
+        self.make_stub("auggie")
+        for lane in ("api", "local"):
+            rc, _, err = self.run_cli("exec", "--host", "auggie", "--lane", lane, "hi there")
+            self.assertEqual(rc, 2, lane)
+            fix = [ln for ln in err.splitlines() if "agentik harness exec" in ln]
+            self.assertEqual(len(fix), 1, err)
+            self.assertTrue(
+                fix[0].endswith("  agentik harness exec --host auggie --lane subscription -- 'hi there'"),
+                fix[0],
+            )
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.read_run_records(), [])
+
+        os.remove(os.path.join(self.stubs, "auggie"))
+        with mock.patch("agentik_harness.exec_run.resolve_script", return_value=None):
+            rc_miss, _, err_miss = self.run_cli("exec", "--host", "auggie", "--cwd", self.repo, "hi")
+        self.assertEqual(rc_miss, 127)
+        self.assertIn("command not found", err_miss)
+        recs = self.read_run_records()
+        self.assertEqual(recs[-1]["host"], "auggie")
+        self.assertEqual(recs[-1]["state"], "failed")
+        self.assertEqual(recs[-1]["exit_code"], 127)
+
     def test_script_from_cmd_extracts_scripts_and_ignores_login_shells(self):
         self.assertEqual(_script_from_cmd("/bin/bash scripts/nightly.sh"), "nightly.sh")
         self.assertEqual(_script_from_cmd("make -C repo check"), "make check")
@@ -396,10 +459,6 @@ class ExecRunTest(HarnessBase):
             self.assertEqual(rc, 2)
             self.assertIn("AGENTIK_LANE", err)
 
-        with mock.patch.dict(os.environ, {"AGENTIK_HOST": "auggie"}):
-            rc, _, err = self.run_cli("exec", "--lane", "subscription", "hi")
-            self.assertEqual(rc, 2)
-            self.assertIn("subscription lane supports claude or agy", err)
 
         # Missing binary exits 127 and records failed run
         rc_miss, _, err_miss = self.run_cli("exec", "--host", "claude", "--cwd", self.repo, "hi")

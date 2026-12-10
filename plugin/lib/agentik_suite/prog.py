@@ -94,6 +94,12 @@ def _names(word, cwd, env, target):
         return False
 
 
+def typed_starts(word, cwd, env, tool):
+    """True where `word`, typed in `cwd`, starts the `tool` that env's PATH reaches: the one
+    public answer to whether a run came through that word (n299)."""
+    return _names(word, cwd, env, _on_path(env, tool))
+
+
 def files(lib, tool):
     """(the launcher, the root setup): the plugin's bin/<tool> and the checkout's setup beside
     the plugins folder; in a tree install-cli froze, <prefix>/share/<tool>/<hash>, the launcher

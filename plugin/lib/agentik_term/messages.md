@@ -871,11 +871,6 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `records.why.holder`: agentik.records names a folder in a repo that keeps its own records out
 - `err.records.dir`: `{dir}` is not a folder; name a folder in a git checkout
 - `err.records.repo`: `{dir}` is in no git checkout, so it has no records to find
-- `doctor.records.own`: the records of `{repo}` are in its own tree, `{records}`
-- `doctor.records.out`: out: the records of `{repo}` are in `{records}`
-- `doctor.records.out_loose`: out: the records of `{repo}` are in `{records}`, in no git repo, so nothing is committed
-- `doctor.records.unset`: unset: `{why}`; set it with git config agentik.records and a folder
-- `doctor.records.broken`: broken: `{why}`
 
 ## Pick
 

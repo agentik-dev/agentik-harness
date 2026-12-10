@@ -374,11 +374,12 @@ def _sources(env, home, public, tree):
     installed_plugins.json outside it; and `versions`, those of the ids and of a folder source's
     manifest, of which build keeps the ones `named_version` takes."""
     market = str(public.get("marketplace") or "")
-    own = {"%s@%s" % (t, market) for t in public.get("tools") or {}}
+    # a public name in another case is the public name: build matches a source with re.I (n315)
+    own = {("%s@%s" % (t, market)).casefold() for t in public.get("tools") or {}}
     found, versions = [], []
     listed = tree.get("sources") if isinstance(tree, dict) else None
     for value in (listed.values() if isinstance(listed, dict) else ()):
-        if not isinstance(value, str) or not value.strip() or value.strip() in own:
+        if not isinstance(value, str) or not value.strip() or value.strip().casefold() in own:
             continue
         value = value.strip()
         found.append(value)
@@ -390,16 +391,18 @@ def _sources(env, home, public, tree):
             versions.append(data.get("version") if isinstance(data, dict) else None)
     base = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home, ".claude")
     known = _json(os.path.join(base, "plugins", "known_marketplaces.json"))
-    found += [k for k in (known if isinstance(known, dict) else ()) if isinstance(k, str) and k != market]
+    found += [k for k in (known if isinstance(known, dict) else ())
+              if isinstance(k, str) and k.casefold() != market.casefold()]
     table = _json(os.path.join(base, "plugins", "installed_plugins.json"))
     table = table.get("plugins") if isinstance(table, dict) else None
     for pid, entries in (table.items() if isinstance(table, dict) else ()):
-        if not isinstance(pid, str) or pid.rpartition("@")[2] == market:
+        if not isinstance(pid, str) or pid.rpartition("@")[2].casefold() == market.casefold():
             continue
         found += [pid, pid.rpartition("@")[2]]
         versions += [e.get("version") for e in (entries if isinstance(entries, list) else ())
                      if isinstance(e, dict)]
-    return {"sources": [v for v in found if v and v != market],
+    # the public marketplace part in another case (`Agentik`) is no source either (n315)
+    return {"sources": [v for v in found if v and v.casefold() != market.casefold()],
             "versions": [v for v in versions if isinstance(v, str)]}
 
 

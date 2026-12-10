@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import io
 import os
+import shutil
 import sys
 
 from agentik_term import term
@@ -47,6 +48,19 @@ HARNESS_ONLY_SUMMARIES = {
     "run-bounded": "run a noisy command, spill full output under XDG state, print at most 4 KB",
     "session": "launch the configured host session (agy, claude, or auggie) with in-tab handover reattachment",
     "exec": "run one non-interactive prompt via subscription, api, or local lane",
+    "tasks": "runs agentik decisions rows, arguments passed through",
+    "message": "runs agentik session line, arguments passed through",
+    "check-queue": "runs agentik session gate, arguments passed through",
+    "batch-merge": "runs agentik session gate train, arguments passed through",
+}
+
+# design/48 section 1.1 (row mh1b R2): a standard-term verb that hands every word after it,
+# untouched, to the agentik command as `agentik <tool> <words...>`; the exit is the target's.
+EXEC_ALIASES = {
+    "tasks": ("decisions", ("rows",)),
+    "message": ("session", ("line",)),
+    "check-queue": ("session", ("gate",)),
+    "batch-merge": ("session", ("gate", "train")),
 }
 
 SUITE_VERB_SUMMARIES = {
@@ -103,6 +117,56 @@ def _suite_verb(verb):
     return _runner
 
 
+def _runnable(path):
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _alias_exec(verb):
+    """Row mh1b R2: replace this process with `agentik <tool> <words> <args>`. The tool is found
+    as the door finds it, `agentik-<tool>` on PATH or beside the door; a missing door or tool is
+    refused exit 2 with the line that installs it."""
+    tool, words = EXEC_ALIASES[verb]
+
+    def _runner(args, out, err):
+        env_map = os.environ if getattr(args, "_env", None) is None else args._env
+        before, after = getattr(args, "_alias_words", ([], list(getattr(args, "words", []) or [])))
+        path = env_map.get("PATH", "")
+        t = make_term(out=out, err=err, env=env_map)
+        door = shutil.which("agentik", path=path)
+        if not door:
+            return refuse(t, verb, "the agentik command is not on PATH",
+                          fix="agentik-harness install-cli")
+        exe = "agentik-" + tool
+        if not (shutil.which(exe, path=path) or _runnable(os.path.join(os.path.dirname(door), exe))):
+            return refuse(t, verb, "%s is not installed" % exe, fix="agentik setup %s" % tool)
+        argv = [door] + list(before) + [tool] + list(words) + list(after)
+        for stream in (out, err):
+            with contextlib.suppress(Exception):
+                stream.flush()
+        try:
+            os.execve(door, argv, dict(env_map))
+        except OSError as exc:
+            return refuse(t, verb, "%s cannot run: %s" % (door, exc.strerror or exc),
+                          fix="agentik-harness install-cli")
+        return 2  # pragma: no cover, execve returns only by raising
+
+    return _runner
+
+
+def _alias_split(argv):
+    """(words before the verb, verb, words after it) where the first word is a verb of
+    EXEC_ALIASES, or `help` and one such verb (its `--help` then goes to the target); else None."""
+    first = _first_positional(argv)
+    if first in EXEC_ALIASES:
+        at = argv.index(first)
+        return argv[:at], first, argv[at + 1:]
+    if first == "help":
+        at = argv.index(first)
+        if len(argv[at + 1:]) == 1 and argv[at + 1] in EXEC_ALIASES:
+            return argv[:at], argv[at + 1], ["--help"]
+    return None
+
+
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
@@ -119,6 +183,8 @@ HARNESS_ONLY_VERBS = {
     "start": cmd_session,
     "exec": cmd_exec,
 }
+for _alias in EXEC_ALIASES:
+    HARNESS_ONLY_VERBS[_alias] = _alias_exec(_alias)
 
 VERBS = dict(HARNESS_ONLY_VERBS)
 VERBS["describe"] = cmd_describe
@@ -338,6 +404,10 @@ def build_parser():
     p_exec.add_argument("--json", action="store_true", help="emit structured JSON output or plan")
     p_exec.add_argument("prompt_words", nargs="*", metavar="[--] PROMPT")
 
+    for alias in EXEC_ALIASES:  # row mh1b R2: every word after the verb goes to the target
+        p_alias = subs.add_parser(alias, help=HARNESS_ONLY_SUMMARIES[alias], add_help=False)
+        p_alias.add_argument("words", nargs=argparse.REMAINDER, metavar="ARGS")
+
     p_desc = subs.add_parser("describe", help=SUITE_VERB_SUMMARIES["describe"])
     p_desc.add_argument("words", nargs="*")
     p_desc.add_argument("--json", action="store_true")
@@ -404,6 +474,13 @@ def main(argv=None, out=None, err=None, env=None):
         argv = sys.argv[1:]
     argv = list(argv)
     env_map = os.environ if env is None else env
+
+    split = _alias_split(argv)
+    if split is not None:  # row mh1b R2: before the global flags are read, so all pass through
+        before, verb, after = split
+        ns = argparse.Namespace(verb=verb, words=after, _env=env, _alias_words=(before, after),
+                                _global_flags={})
+        return VERBS[verb](ns, out, err)
 
     try:
         gflags, rest = term.parse_global_flags(argv, env=env_map)

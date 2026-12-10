@@ -382,7 +382,8 @@ def _write(cmd, word, target, arg, login, public, listed):
             code, _out, _err, state = send._run(["gh", "issue", "close", str(number), "-R", where,
                                                  "--reason", REASONS[o["close_as"] or "completed"]],
                                                 env, wall=send.FILE_WALL)
-            if code != 0:  # n330: a rerun would post the text again
+            if code != 0 and state == "ran":  # n330: a rerun would post the text again; a close
+                # past its wall may have landed, so it keeps the timeout's line (review 1 F1)
                 raise _usage(cmd, "gh", "err.issues.write.posted", exit_code=1, remedy=False,
                              repo=where, number=number)
     else:

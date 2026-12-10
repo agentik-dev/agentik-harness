@@ -197,7 +197,7 @@ class Refused(Exception):
 class IssuesCloseTest(unittest.TestCase):
     """n330, n332: a close checks the state first, and says when the text was posted alone."""
 
-    def close(self, state, close_code):
+    def close(self, state, close_code, close_state="ran"):
         calls = []
 
         def run(argv, env, data=None, wall=None):
@@ -205,7 +205,7 @@ class IssuesCloseTest(unittest.TestCase):
             if argv[1:3] == ["issue", "view"]:
                 return 0, json.dumps({"state": state}).encode(), "", "ran"
             if argv[1:3] == ["issue", "close"]:
-                return close_code, b"", "", "ran"
+                return close_code, b"", "", close_state
             return 0, b"", "", "ran"
 
         t = types.SimpleNamespace(line=lambda *a, **k: None, json=lambda *a: None)
@@ -225,6 +225,12 @@ class IssuesCloseTest(unittest.TestCase):
         got, calls = self.close("OPEN", 1)
         self.assertIsInstance(got, Refused)
         self.assertEqual(got.mid, "err.issues.write.posted")
+        self.assertEqual(got.exit_code, 1)
+
+    def test_review1_f1_a_close_past_its_wall_keeps_the_timeout_message(self):
+        got, calls = self.close("OPEN", None, "timed out")  # gh may have closed it before it was killed
+        self.assertIsInstance(got, Refused)
+        self.assertEqual(got.mid, "err.issues.write.timeout")
         self.assertEqual(got.exit_code, 1)
 
     def test_n332_a_closed_issue_gets_no_comment(self):

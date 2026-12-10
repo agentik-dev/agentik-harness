@@ -81,6 +81,14 @@ _CHARTER_MODE_RE = re.compile(
 )
 
 
+def _exc_text(exc):
+    """An exception's message, or its class name where the message says nothing (`''`)."""
+    text = str(exc)
+    if text.strip() in ("", "''", '""'):
+        return type(exc).__name__
+    return text
+
+
 def call_conversation_service(method, payload, env=None, timeout=10):
     """POST `payload` to `http://$ANTIGRAVITY_LS_ADDRESS/product.v1.ConversationService/<method>`."""
     env = os.environ if env is None else env
@@ -111,7 +119,7 @@ def call_conversation_service(method, payload, env=None, timeout=10):
             body = ""  # an unreadable error body is still the HTTP failure, never a traceback
         return None, "HTTP %d: %s" % (exc.code, body)
     except (OSError, ValueError, http.client.HTTPException) as exc:
-        return None, str(exc) or exc.__class__.__name__
+        return None, _exc_text(exc)
 
 
 def list_conversations(page_size=20, env=None, timeout=10):

@@ -501,6 +501,33 @@ class RespawnHandoverTest(HarnessBase):
                     if extra:
                         self.assertFalse(json.loads(out)["ok"])
 
+    def test_error_text_is_never_empty(self):
+        # F6: an exception whose str is empty or '' gives its class name
+        import http.client
+        env = {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:9", "ANTIGRAVITY_CSRF_TOKEN": "t"}
+        cases = [
+            (http.client.BadStatusLine(""), "BadStatusLine"),
+            (http.client.RemoteDisconnected(""), "RemoteDisconnected"),
+            (OSError(), "OSError"),
+            (ValueError(""), "ValueError"),
+        ]
+        for exc, name in cases:
+            with self.subTest(exc=name):
+                with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=exc)):
+                    res, why = cc.call_conversation_service("CreateConversation", {}, env=env)
+                self.assertIsNone(res)
+                self.assertIn(name, why)
+                self.assertNotIn(why.strip(), ("", "''", '""'))
+        self.live_env()
+        self.write_handover()
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=http.client.BadStatusLine(""))):
+            rc, _, err = self.run_cli("respawn", "--ephemeral")
+        self.assertEqual(rc, 2, err)
+        self.assertIn("BadStatusLine", read_meter(PRED)["handover_error"])
+        # a message that says something is kept as it is
+        with mock.patch("urllib.request.urlopen", mock.Mock(side_effect=OSError("Connection refused"))):
+            self.assertEqual(cc.call_conversation_service("X", {}, env=env), (None, "Connection refused"))
+
     def test_second_respawn_refuses_without_force(self):
         self.live_env()
         self.write_handover()

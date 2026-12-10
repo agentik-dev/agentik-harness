@@ -1,0 +1,32 @@
+# Sitting 2026-12-10-1: hw2-harness-wish, the wish list's small rows
+
+| item | value |
+|---|---|
+| goal | fix what a small change fixes among n1, n2, n7, n9, n12, n13 and two rows filed from the cx1 reviews; leave the rest with a reason |
+| budget | builder, about 80 tool calls |
+| pin | main `709afc7` |
+| window | 1000k |
+| agents | 0 |
+
+## Done-ness
+- [x] the sitting's page written at open: this file; a small change (suite entry 17), no packet
+- [ ] n15 filed and fixed: `spawn` on a service answer that is not an object
+- [ ] n16 filed and fixed: a malformed `ANTIGRAVITY_LS_ADDRESS` gives a traceback
+- [ ] n12: the `help` form's refusal line
+- [ ] n1, n2, n7, n9, n13 read and left with a reason
+- [ ] tests red at the pin and green; lint, doclint, hygiene clean; the full check queued through the gate after the last commit
+
+## Handover
+- none yet
+
+## Waits on the owner
+- none
+
+## While waiting
+- none
+
+## Next act
+File n15 and n16, then the tests and fixes, one commit per row.
+
+## Exit
+open

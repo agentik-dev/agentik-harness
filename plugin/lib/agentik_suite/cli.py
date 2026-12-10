@@ -751,6 +751,14 @@ class Command:
         t.help_page(lines, version=self.version, tool_name=slots["tool"])
         return 0
 
+    def _alias_rows(self):
+        """Row mh1b R3: each standard-term verb of the harness, one line naming what it runs."""
+        try:
+            from agentik_harness.cli import ALIAS_RUNS
+        except ImportError:
+            return []
+        return [(self.say(verb), "runs " + runs) for verb, runs in ALIAS_RUNS]
+
     def full_list(self, all_verbs=False):
         """Level-1 help index via `help_index`, or full list with `help all`."""
         t, slots = self.t, self.slots()
@@ -769,7 +777,7 @@ class Command:
                 pointers=[
                     (self.say("help", "flags"), "global flags and exit codes"),
                     (self.say("help", "all"), "every verb and installed tool"),
-                ],
+                ] + self._alias_rows(),
             )
         else:
             lines = [

@@ -480,6 +480,27 @@ class RespawnHandoverTest(HarnessBase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(seen["succ_at_update"], SUCC)
 
+    def test_create_answer_of_the_wrong_shape_is_written_unspawned(self):
+        # F2: a 200 that is not an object, or has no usable conversation id
+        bodies = [b"[1]", b'"abc"', b"7", b"null", b'{"conversation": "abc"}', b'{"conversation": [1]}',
+                  b'{"conversation": {}}', b'{"conversation": {"id": null}}', b"{}"]
+        for idx, body in enumerate(bodies):
+            for extra in ((), ("--json",)):
+                with self.subTest(body=body, extra=extra):
+                    cid = "conv-f2-%d-%d" % (idx, len(extra))
+                    self.live_env(cid)
+                    self.write_handover(cid)
+                    with mock.patch("urllib.request.urlopen", fake_urlopen(lambda: FakeResp(body))):
+                        rc, out, err = self.run_cli("respawn", "--ephemeral", *extra)
+                    self.assertEqual(rc, 2, err)
+                    self.assertNotIn("Traceback", err)
+                    meter = read_meter(cid)
+                    self.assertEqual(meter["handover_state"], "written_unspawned")
+                    self.assertIn("CreateConversation returned", meter["handover_error"])
+                    self.assertNotIn("successor_cid", meter)
+                    if extra:
+                        self.assertFalse(json.loads(out)["ok"])
+
     def test_second_respawn_refuses_without_force(self):
         self.live_env()
         self.write_handover()

@@ -16,7 +16,7 @@
 - [x] R4: version 0.4.0; one HANDOFF row
 - [x] tests red at the pin and green; doclint, hygiene clean; the full check queued through the gate after this commit
 
-- [ ] fix 1 (review 1): F1 [x], F2 [ ], F6 [ ], F5 [ ], F4 [ ]; tests, lint, doclint, hygiene; the check queued
+- [ ] fix 1 (review 1): F1 [x], F2 [x], F6 [ ], F5 [ ], F4 [ ]; tests, lint, doclint, hygiene; the check queued
 
 ## Handover
 - open by level: S3 fix 1 of review 1 (F1, F2, F4 to F6); F3 goes to the observer at the landing, F7 needs nothing
@@ -31,7 +31,7 @@
 - none
 
 ## Next act
-Fix 1: F2, a 200 that is not the expected object is written_unspawned.
+Fix 1: F6, an empty exception text gives the class name.
 
 ## Exit
 open

@@ -628,7 +628,18 @@ def cmd_respawn(args, out, err):
         _emit_json(out, doc)
         return 0
 
-    new_cid = str((((res or {}).get("conversation") or {}).get("id")) or "") if not failure else ""
+    conversation = res.get("conversation") if isinstance(res, dict) else None
+    if not isinstance(conversation, dict):
+        conversation = None
+    new_cid = ""
+    if not failure:
+        new_cid = str((conversation or {}).get("id") or "")
+        # A 200 of the wrong shape is a failure with a reason, never an AttributeError.
+        if res is not None and not isinstance(res, dict):
+            failure = "CreateConversation returned an unexpected answer (a JSON %s)" % type(res).__name__
+        elif isinstance(res, dict) and res.get("conversation") is not None and conversation is None:
+            failure = "CreateConversation returned an unexpected answer (conversation is a JSON %s)" % (
+                type(res["conversation"]).__name__)
     if not failure and new_cid and not valid_conversation_id(new_cid):
         failure = "CreateConversation returned an unsafe conversation id %r" % new_cid[:80]
         new_cid = ""
@@ -698,7 +709,7 @@ def cmd_respawn(args, out, err):
     if args.json:
         doc = dict(plan)
         doc.update({"ok": True, "successor_cid": new_cid, "handover_state": "completed",
-                    "attach_command": attach, "conversation": (res or {}).get("conversation")})
+                    "attach_command": attach, "conversation": conversation})
         _emit_json(out, doc)
         return 0
     out.write("respawn: started %s successor %s (%s)\n" % (mode, new_cid, title))

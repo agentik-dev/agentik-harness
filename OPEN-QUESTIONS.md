@@ -8,7 +8,3 @@
 - 2026-12-06: (coordinator landing ruling) The context-rotation work lands on `main` as one squash commit at version `0.2.3`, as the owner asked; branch `cx-four-layer-context` keeps the per-slice history, where review fixes moved the version through `0.2.3-rc.1` to `0.2.6` because `scripts/plugin-version-check` needs a bump on every commit that touches `plugin/`.
 
 ## Answered
-
-- 6. At-most-once Stop handover and XDG fallback for interactive tabs: Warm a parked successor (2026-12-06; owner answer in sitting 2026-12-05-3 (design/46 choice 1))
-- 7. Interactive terminal pane switching via agentik harness session: Switch pane on /exit (2026-12-06; owner answer in sitting 2026-12-05-3 (design/46 choice 2))
-- 8. Multi-wave /swarm coordinator rotation at wave boundaries: Rotate between waves (2026-12-06; owner answer in sitting 2026-12-05-3 (design/46 choice 3))

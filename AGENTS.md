@@ -7,11 +7,11 @@ This repository compiles declarative Agentik preferences (`preferences.yaml`, `.
 - Zero em-dashes in tracked files.
 
 <!-- BEGIN GENERATED: decisions -->
-Generated from `DECISIONS.md` by `agentik decisions render --into AGENTS.md`; edit the ledger and rerun it, never this block.
+Generated from `decisions/` by `agentik decisions render --into AGENTS.md`; change a rule with `agentik decisions propose`, never by editing this block or `DECISIONS.md`.
 
-1. **Commit by explicit path.** Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word. (2026-12-05)
+- 1.0 Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.
 
-The other entries in force, one line each; `agentik decisions show N` reads one.
+The other ADRs in force, one line each; `agentik decisions show N` reads one.
 
 - 2 Stdlib Python 3.9 floor (Architecture)
 - 3 Dual instruction rendering (Architecture)

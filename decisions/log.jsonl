@@ -1,0 +1,9 @@
+{"event":"migrate","date":"2026-12-10","archive":{"DECISIONS.md":"sha256:5ef88885e5e1ae919a50f0e495f7374dc8297acc1155491321480e0d87621d91","answered.md":"sha256:f52018f5e7cc6d4946588de3dbd737faeb73ebdcd3e929f447116dd3db5ed7ba"},"next":9}
+{"event":"import","adr":1,"date":"2026-12-10","digest":"sha256:6c6c25ee94d9a4af33ff152c105917a341ba5e05f8d4000aec04e57803dde77a","adds":["1.0"],"retires":[]}
+{"event":"import","adr":2,"date":"2026-12-10","digest":"sha256:5aeeeb6ec833d2228b006ee69097b9d6e1270f6530d8cac9ff3f87546bb5dd02","adds":["2.0"],"retires":[]}
+{"event":"import","adr":3,"date":"2026-12-10","digest":"sha256:5af16e3c1208d5b45c2a572b29b4914c1362ea0761c4120f1210b551747b2e33","adds":["3.0"],"retires":[]}
+{"event":"import","adr":4,"date":"2026-12-10","digest":"sha256:afa18fa84917081bf4159822cb9ef9855f6e9f2a1ffc87bf702986e65664990e","adds":["4.0"],"retires":[]}
+{"event":"import","adr":5,"date":"2026-12-10","digest":"sha256:8abc64e7addf8f50ef78c97169ba1199ec98de9913b11e55f6adb2d1ba5471fc","adds":["5.0"],"retires":[]}
+{"event":"import","adr":6,"date":"2026-12-10","digest":"sha256:765163df5b8c4b5917a7af7a151defa8dc0ffc30d9654beb45e178f6f837a4b1","adds":["6.0"],"retires":[]}
+{"event":"import","adr":7,"date":"2026-12-10","digest":"sha256:a9456f91999531b9bf33787e37bc75927e26ae84674171ff143533214ca06793","adds":["7.0"],"retires":[]}
+{"event":"import","adr":8,"date":"2026-12-10","digest":"sha256:68eb88525eefa9672d0ed1f11d085a35ea6dacf9903bd5eb82e6228f5eef5988","adds":["8.0"],"retires":[]}

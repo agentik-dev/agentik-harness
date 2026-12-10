@@ -36,6 +36,7 @@ __all__ = [
 HARNESS_ONLY_SUMMARIES = {
     "sync": "compile preferences into Antigravity, Claude Code, and Auggie targets",
     "band": "compute usage-window pacing band and context meter banner",
+    "quota": "runs agentik harness band: the quota tier and context meter banner",
     "vocabulary": "check files against .agentik/vocabulary.yaml in zero tokens",
     "render": "lint DECISIONS.md and synchronize CLAUDE.md and AGENTS.md",
     "ask": "emit open owner questions as Antigravity ask_question or Claude JSON",
@@ -105,6 +106,7 @@ def _suite_verb(verb):
 HARNESS_ONLY_VERBS = {
     "sync": cmd_sync,
     "band": cmd_band,
+    "quota": cmd_band,
     "vocabulary": cmd_vocabulary,
     "render": cmd_render,
     "ask": cmd_ask,
@@ -141,12 +143,14 @@ def build_parser():
     p_sync.add_argument("--json", action="store_true")
     p_sync.add_argument("repos", nargs="*", metavar="REPO")
 
-    p_band = subs.add_parser("band", help=HARNESS_ONLY_SUMMARIES["band"])
-    p_band.add_argument("--repo", default=None)
-    p_band.add_argument("--model", default=None)
-    p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
-    p_band.add_argument("--refresh", action="store_true")
-    p_band.add_argument("--json", action="store_true")
+    # `quota` (design/48 section 1.1, row mh1b R1) is the standard term for `band`: one flag set.
+    for band_verb in ("band", "quota"):
+        p_band = subs.add_parser(band_verb, help=HARNESS_ONLY_SUMMARIES[band_verb])
+        p_band.add_argument("--repo", default=None)
+        p_band.add_argument("--model", default=None)
+        p_band.add_argument("--host", choices=("auto", "agy", "claude", "auggie"), default=None)
+        p_band.add_argument("--refresh", action="store_true")
+        p_band.add_argument("--json", action="store_true")
 
     p_vocab = subs.add_parser("vocabulary", help=HARNESS_ONLY_SUMMARIES["vocabulary"])
     p_vocab.add_argument("action", nargs="?", choices=("check",), default="check")

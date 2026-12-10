@@ -126,6 +126,12 @@ def installed(env, lib=None, cwd=None):
     return [name for name, row in rows(env, lib, cwd).items() if row["kind"] != "absent"]
 
 
+def exes(suite, on_path, env, cwd=None):
+    """{name: path} of each tool `listed` finds a file that runs for, the suite left out: a tool on
+    PATH, or installed as a plugin alone, as `config` and `doctor` reach it (wish-list row n204)."""
+    return {e["name"]: e["exe"] for e in listed(suite, on_path, env, cwd=cwd)[1:] if e["exe"]}
+
+
 def runs(env, on_path, cwd=None):
     """{name: path} of `on_path` ({name: path}), each file the finder passes over replaced by the
     one it says runs, or left out when none does (R3)."""

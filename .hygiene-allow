@@ -22,6 +22,7 @@ NICE_TO_HAVE.md: sibling  # wish list naming sibling tools
 OPEN-QUESTIONS.md: sibling  # open questions file
 README.md: sibling  # public documentation naming sibling plugins
 design/readme/*: sibling  # README source naming sibling plugins
+design/packets/au1a-auggie-exec.md: sibling  # names the ledger skill's Auggie command file
 history/sittings/*: sibling  # sitting charters naming sibling tools
 plugin/.claude-plugin/*: sibling  # manifest
 plugin/bin/*: sibling  # canonical launcher and door

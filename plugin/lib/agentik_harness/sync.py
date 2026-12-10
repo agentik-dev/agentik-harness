@@ -5,7 +5,7 @@ import os
 
 from agentik_term import term
 
-from .agy_assets import auggie_rules_markdown, render_agy_plugin_files
+from .agy_assets import auggie_command_files, auggie_rules_markdown, render_agy_plugin_files
 from .decisions_bridge import sync_agents_md
 from .term_io import refuse, term_from_args
 from .yaml_lite import find_git_top, load_merged_preferences
@@ -237,11 +237,16 @@ def sync_targets(host="all", repos=None, plugin_dir=None, dry_run=False, env=Non
         aug_st = _sync_auggie_settings(aug_settings, dry_run=dry_run, env=env)
         actions.append({"host": "auggie", "target": aug_settings, "status": aug_st})
         rule_text = auggie_rules_markdown(prefs)
+        commands = auggie_command_files(prefs)
         for r in repos:
             top = find_git_top(r) or r
             dst = os.path.join(top, ".augment", "rules", "agentik.md")
             st = _write_if_changed(dst, rule_text, dry_run=dry_run)
             actions.append({"host": "auggie", "target": dst, "status": st})
+            for name, text in sorted(commands.items()):
+                cdst = os.path.join(top, ".augment", "commands", name)
+                cst = _write_if_changed(cdst, text, dry_run=dry_run)
+                actions.append({"host": "auggie", "target": cdst, "status": cst})
             if os.path.isfile(os.path.join(top, "DECISIONS.md")):
                 res = sync_agents_md(top, dry_run=dry_run)
                 actions.append({
@@ -289,24 +294,32 @@ def cmd_sync(args, out, err):
     t = term_from_args(args, out=out, err=err, env=env)
     if getattr(args, "plain", False) and getattr(args, "json", False):
         return refuse(t, "sync", "--json and --plain name two surfaces: give one")
+    check = bool(getattr(args, "check", False))
     res = sync_targets(
         host=args.host,
         repos=args.repos,
         plugin_dir=args.plugin_dir,
-        dry_run=args.dry_run,
+        dry_run=args.dry_run or check,
         env=env,
         force=getattr(args, "force", False),
     )
+    actions = res["actions"]
+    states = [_sync_state(a["status"], check) for a in actions]
     if args.json:
         t.json(res)
-        return 0
-    actions = res["actions"]
+        return term.grade_exit(states) if check else 0
     if not actions:
         t.empty_section("sync")
         return 0
     rows = []
-    for act in actions:
-        st = _SYNC_STATE.get(act["status"], "note")
+    for act, st in zip(actions, states):
         rows.append((st, [term.name(act["host"]), term.path(act["target"]), act["status"]], None))
     t.table(rows)
-    return term.grade_exit([_SYNC_STATE.get(a["status"], "note") for a in actions])
+    return term.grade_exit(states)
+
+
+def _sync_state(status, check=False):
+    """`--check` grades a target that would be written as a fail: the host's files have drifted."""
+    if check and status == "would_write":
+        return "fail"
+    return _SYNC_STATE.get(status, "note")

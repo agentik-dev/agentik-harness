@@ -211,6 +211,8 @@ def build_parser():
     p_sync.add_argument("--host", choices=("agy", "claude", "auggie", "all"), default="all")
     p_sync.add_argument("--plugin-dir", default=None, help="override Antigravity plugin destination")
     p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--check", action="store_true",
+                        help="report every target without writing; exit 1 when any would be written")
     p_sync.add_argument("--force", action="store_true", help="overwrite custom statusLine instead of preserving")
     p_sync.add_argument("--json", action="store_true")
     p_sync.add_argument("repos", nargs="*", metavar="REPO")
@@ -386,13 +388,13 @@ def build_parser():
         "exec",
         help=HARNESS_ONLY_SUMMARIES["exec"],
         description=(
-            "Run one prompt in non-interactive mode across subscription (`claude -p` or "
-            "`agy -p`), `api` (`agentik-agents fanout`), or `local` (`agentik-agents local`), "
+            "Run one prompt in non-interactive mode across subscription (`claude -p`, "
+            "`agy -p` or `auggie --print`), `api` (`agentik-agents fanout`), or `local` (`agentik-agents local`), "
             "stamping `<state_root>/runs/<run_id>.json` for `agentik observer`."
         ),
     )
     p_exec.add_argument(
-        "--host", choices=("auto", "claude", "agy"), default=None,
+        "--host", choices=("auto", "claude", "agy", "auggie"), default=None,
         help="target host for subscription lane (default: $AGENTIK_HOST > defaults.host > auto)",
     )
     p_exec.add_argument(

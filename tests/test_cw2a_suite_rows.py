@@ -95,7 +95,30 @@ class N315PublicNameInAnotherCase(Base):
         found = scrub._sources(self.env(), self.home, public, tree)["sources"]
         self.assertNotIn("Agentik", found)
         self.assertIn("acme", found)
-        self.assertIn("respeak@Agentik", found)
+        self.assertIn("zipkit@acme", found)
+        # the whole public id in another case is the public tool, no source (review 1 F1)
+        self.assertNotIn("respeak@Agentik", found)
+
+    def test_installed_id_in_another_case_is_public(self):
+        base = os.path.join(self.home, ".claude", "plugins")
+        os.makedirs(base)
+        with open(os.path.join(base, "installed_plugins.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"plugins": {"respeak@Agentik": [{"version": "1.0.0"}],'
+                     ' "zipkit@acme": [{"version": "2.0.0"}]}}')
+        public = {"marketplace": "agentik", "tools": {"respeak": {}}}
+        found = scrub._sources(self.env(), self.home, public, {})["sources"]
+        self.assertNotIn("respeak@Agentik", found)
+        self.assertIn("zipkit@acme", found)
+
+    def test_review_probe_public_install_line_kept(self):
+        public = {"marketplace": "agentik", "tools": {"respeak": "agentik-dev/agentik-respeak",
+                                                      "zipkit": "agentik-dev/agentik-zipkit"}}
+        tree = {"sources": {"respeak": "respeak@Agentik"}}
+        src = scrub._sources({"HOME": self.home}, self.home, public, tree)
+        self.assertEqual(src["sources"], [])
+        m = scrub.build(public, home=self.home, **src)
+        text = "install with: claude plugin install respeak@agentik, and zipkit@agentik too"
+        self.assertEqual(scrub.scrub(text, m)[0], text)
 
 
 class N319FlagNamedWhole(Base):

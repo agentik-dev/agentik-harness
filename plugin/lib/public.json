@@ -8,6 +8,7 @@
     "observer": "agentik-dev/agentik-observer",
     "agents": "agentik-dev/agentik-agents",
     "consult": "agentik-dev/agentik-consult",
+    "spec": "agentik-dev/agentik-spec",
     "suite": "agentik-dev/agentik-commons"
   },
   "needs": {"relay": ["Go"], "respeak": ["PyYAML"], "observer": ["uv"]},

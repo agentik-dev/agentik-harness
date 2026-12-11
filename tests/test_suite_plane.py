@@ -837,6 +837,19 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         # page() names only a tool that installs its own command, so consult has none
         self.assertIsNone(tools.page(lib_dir, "consult"))
 
+    def test_public_spec_registration(self):
+        from agentik_suite import tools
+
+        lib_dir = str(REPO_ROOT / "plugin" / "lib")
+        pub = tools.public(lib_dir)
+        self.assertEqual(pub["tools"]["spec"], "agentik-dev/agentik-spec")
+        # stdlib only, and its command is agentik-spec: no need and no own command
+        self.assertNotIn("spec", pub["needs"])
+        self.assertNotIn("spec", pub["own_command"])
+        # no status read yet (its describe names the doctor read alone)
+        self.assertNotIn("spec", pub["reads"])
+        self.assertIsNone(tools.page(lib_dir, "spec"))
+
     def test_public_observer_registration_and_workbox_https_uv_update(self):
         from agentik_suite import plan, tools
 

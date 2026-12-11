@@ -551,6 +551,11 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `status.hung`: `{name}`: running but silent; start it: `{start}`
 - `status.unknown`: `{name}`: not checked: ps gave no listing
 - `status.unknown.listing`: `{name}`: not checked: `{path}` gave a listing that lacks this process
+- `status.revision.waiting`: `{key}`: revision `{revision}` waits for its intake; run: `{command}`
+- `status.revision.unreadable`: `{path}` cannot be read as a requirements file; run: `{command}`
+- `status.revision.unreadable.bare`: a requirements file cannot be read; run: `{command}`
+- `status.revision.more`: `{n}` more requirements lines; run: `{command}`
+- `status.revision.more.one`: 1 more requirements line; run: `{command}`
 - `hint.status.unchecked`: `{name}` is not checked: add match and start in `{path}`, then `{status}` --check
 - `status.label.watchers`: watchers
 - `status.label.sessions`: sessions
@@ -665,6 +670,9 @@ Each item below is one message the command prints, by its id; the writer in `ter
 - `status.owner.steps`: `{n}` build order rows waiting on the owner
 - `status.owner.steps.one`: 1 build order row waiting on the owner
 - `status.owner.steps.uncounted`: build order rows not counted
+- `status.owner.revisions`: `{n}` requirements revisions waiting for their intake
+- `status.owner.revisions.one`: 1 requirements revision waiting for its intake
+- `status.owner.revisions.uncounted`: requirements revisions not counted
 
 ## Doctor
 

@@ -4,13 +4,17 @@ The declaration is the user file's `watchers` alone (settings.user_path). The li
 `ps -axo pid,ppid,uid,etime,command` under a 1 s wall, or a saved one given by `--ps`. A watcher
 runs when a process of the reader's uid has its `match` as the head of its command (the head
 found past an interpreter, a shell or `env`, by basename or a link's target), and its beat file,
-when it names one, is within its `fresh_s`. The check runs no tool, reads no cache, starts `ps`
-at most, and says nothing when every watcher runs.
+when it names one, is within its `fresh_s`. The check reads no cache, starts `ps` and, where the
+finder gives a file that runs for `spec`, that file's `status --check --json` beside it under the
+same wall, and says nothing when every watcher runs and no requirements revision waits for its
+intake (packet hr1-spec-revisions R4 to R7). The spec read runs no `describe`; a read that fails
+says nothing and leaves the exit code the watchers'.
 """
 import datetime
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import time
@@ -32,6 +36,14 @@ S_IFMT, S_IFREG = 0o170000, 0o100000  # a mode's type bits, and a regular file's
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 ISO = re.compile(r"(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d(?::\d\d(?:\.\d+)?)?)(Z|[+-]\d\d:?\d\d)?\Z")
 LINE = {"missing": "status.missing", "hung": "status.hung"}
+# the spec tool's read of requirements revisions waiting for their intake (hr1-spec-revisions):
+# its tool, its name in public.json's `reads` and READS, and its argv, fixed here beside the name
+SPEC, SPEC_READ, SPEC_ARGV = "spec", "revisions", ("status", "--check", "--json")
+SPEC_REMEDY = "agentik spec status --check"
+SPEC_SHOWN = 8  # the check's revision lines before the one that counts the rest (R5)
+SPEC_SCHEMA = re.compile(r".*/([0-9]+)\Z")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")  # the reader's: C0, DEL and C1
+TEXT_MAX = 80  # the reader's bound on a word an answer gives
 
 
 def when(text):
@@ -111,10 +123,131 @@ def listing(env):
     argv = ps_argv(env)
     if argv is None:
         return None
-    code, out, state = tools.run_all([("ps", argv)], env, deadline=time.monotonic() + WALL)["ps"]
+    return _ps_text(tools.run_all([("ps", argv)], env, deadline=time.monotonic() + WALL)["ps"])
+
+
+def _ps_text(result):
+    code, out, state = result
     if state != "ran" or code != 0:
         return None
     return out.decode("utf-8", "replace")
+
+
+# ---- the spec tool's revisions (packet hr1-spec-revisions) -------------------------------------
+
+def clean(text, cap=TEXT_MAX):
+    """A text value as the reader cleans it (status_read._clean): control characters removed,
+    ends trimmed, cut at `cap` (none where None)."""
+    return CONTROL.sub("", text).strip()[:cap]
+
+
+def spec_file(cmd):
+    """The file the finder says runs for `spec`, or None; it starts no process (R4)."""
+    own = cmd.tool[len("agentik-"):] if cmd.tool.startswith("agentik-") else cmd.tool
+    if own == SPEC:
+        return None
+    return tools.exes(own, cmd._on_path(), cmd.env, cmd.cwd).get(SPEC)
+
+
+def revisions(answer):
+    """(waiting, unreadable, fields) of an answer of `status --check --json` (R2's pins): each
+    waiting entry {key, revision, path}, its key cleaned; each unreadable path as given; `fields`
+    the pins the answer failed, by key, so an answer with any reads `changed` and counts none."""
+    fields = []
+
+    def pin(obj, key, ok):
+        if isinstance(obj, dict) and key in obj and ok(obj[key]):
+            return obj[key]
+        if key not in fields:
+            fields.append(key)
+        return None
+
+    def is_list(v):
+        return isinstance(v, list)
+
+    def is_text(v):
+        return isinstance(v, str)
+
+    waiting, unreadable = [], []
+    for e in pin(answer, "waiting", is_list) or ():
+        key, rev, path = pin(e, "key", is_text), pin(e, "revision", _number), pin(e, "path", is_text)
+        if key is not None and rev is not None and path is not None:
+            whole = isinstance(rev, float) and rev.is_integer()
+            waiting.append({"key": clean(key), "revision": int(rev) if whole else rev, "path": path})
+    for path in pin(answer, "unreadable", is_list) or ():
+        if is_text(path):
+            unreadable.append(path)
+        elif "unreadable" not in fields:
+            fields.append("unreadable")
+    return waiting, unreadable, fields
+
+
+def intake(path):
+    """The remedy for a waiting revision (R7): `agentik spec intake <path>`, the path quoted as
+    shlex.quote quotes, where it holds no control character; else the read's own line."""
+    return "agentik spec intake " + shlex.quote(path) if tools.plain(path) is not None else SPEC_REMEDY
+
+
+def spec_read(result, secs):
+    """R6's object for one run of the spec file: {state, ms, waiting, unreadable}, the state `ok`,
+    `timed out`, `unreadable` (it could not start, exited non-zero or printed no JSON object) or
+    `changed` (a pin failed, or a schema above 1); both lists empty unless `ok`."""
+    code, out, state = result
+    obj = {"state": "unreadable", "ms": int(round(secs * 1000)) if secs is not None else None,
+           "waiting": [], "unreadable": []}
+    if state == "timed out":
+        obj["state"], obj["ms"] = "timed out", int(round(WALL * 1000))
+        return obj
+    if state != "ran" or code != 0:
+        return obj
+    try:
+        answer = json.loads(out.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return obj
+    if not isinstance(answer, dict):
+        return obj
+    waiting, unreadable, fields = revisions(answer)
+    schema = answer.get("schema")
+    m = SPEC_SCHEMA.match(schema) if isinstance(schema, str) else None
+    if fields or m and int(m.group(1)) > 1:
+        obj["state"] = "changed"
+        return obj
+    obj.update(state="ok", waiting=waiting, unreadable=unreadable)
+    return obj
+
+
+def reads(env, exe, ps):
+    """(the listing's text or None, the spec read's object): the spec file and, where `ps`, the
+    listing, started together under one WALL, each process group killed at the wall (R4)."""
+    jobs = [("spec", [exe] + list(SPEC_ARGV))]
+    argv = ps_argv(env) if ps else None
+    if argv is not None:
+        jobs.append(("ps", argv))
+    times = {}
+    found = tools.run_all(jobs, env, deadline=time.monotonic() + WALL, times=times)
+    return (_ps_text(found["ps"]) if argv is not None else None), spec_read(found["spec"], times.get("spec"))
+
+
+def revision_lines(t, rev):
+    """The check's rows for an `ok` spec read (R5): a waiting revision or an unreadable path a
+    row each, at most SPEC_SHOWN, then one that counts the rest."""
+    found = [("waiting", e) for e in rev["waiting"]] + [("unreadable", p) for p in rev["unreadable"]]
+    lines = []
+    for kind, e in found[:SPEC_SHOWN]:
+        if kind == "waiting":
+            text = t.text("status.revision.waiting", key=e["key"], revision=e["revision"],
+                          command=intake(e["path"]))
+            lines.append(("fail", [term.name(e["key"]), text], None))
+        elif tools.plain(e) is not None:
+            text = t.text("status.revision.unreadable", path=shlex.quote(e), command=SPEC_REMEDY)
+            lines.append(("fail", [term.name(SPEC), text], None))
+        else:
+            lines.append(("fail", [term.name(SPEC), t.text("status.revision.unreadable.bare", command=SPEC_REMEDY)], None))
+    rest = len(found) - SPEC_SHOWN
+    if rest > 0:
+        mid = "status.revision.more.one" if rest == 1 else "status.revision.more"
+        lines.append(("fail", [term.name(SPEC), t.text(mid, n=rest, command=SPEC_REMEDY)], None))
+    return lines
 
 
 def rows(text):
@@ -343,12 +476,17 @@ def _status(cmd, nouns):
         fault = t.text("config.fault" if f.line else "config.fault.noline",
                        path=plan.shown(f.path, home), line=f.line, why=f.why)
         raise Refusal("bad_file", "err.status.file", None, fault=fault)
-    procs, bad = None, None
+    procs, bad, rev = None, None, None
+    fetch = bool(watchers) and text is None
+    spec = spec_file(cmd)
+    if spec is not None:  # beside ps, under its wall (R4); with no file for spec, the pin's path
+        got, rev = reads(cmd.env, spec, fetch)
+        text = got if fetch else text
+    elif fetch:
+        text = listing(cmd.env)
     if watchers:
-        if text is None:
-            text = listing(cmd.env)
-            if text is not None and not holds_self(rows(text)):
-                text, bad = None, ps_argv(cmd.env)[0]
+        if fetch and text is not None and not holds_self(rows(text)):
+            text, bad = None, ps_argv(cmd.env)[0]
         procs = rows(text) if text is not None else None
     found = [check(w, procs, now, cmd.env, os.getuid()) for w in watchers]
     shown = [r for r in found if r["state"] != "running"]
@@ -356,25 +494,33 @@ def _status(cmd, nouns):
         "unknown" if r["state"] == "unknown" else ("ok" if r["state"] == "running" else "fail")
         for r in found
     ]
+    if rev is not None and rev["state"] == "ok":  # graded as a watcher not running (R5)
+        outcomes += ["fail"] * (len(rev["waiting"]) + len(rev["unreadable"]))
     exit_code = term.grade_exit(outcomes)
     if o["json"]:
         obj = {"schema": "agentik.status/1", "ok": True, "check": True, "watchers": found}
+        if rev is not None:
+            obj["revisions"] = rev  # held only where a file runs for spec (R6)
         if bad:
             obj["fault"] = "bad_listing"  # held only when the listing was bad: su1's object as it was
         t.json(obj)
     else:
-        rows = []
+        # `lines`, not `rows`: a local of that name made the module's rows() unbound above, so a
+        # check with a watcher declared and no --ps raised at the pin
+        lines = []
         for r in shown:
             if r["state"] == "unknown" and bad:
-                rows.append(("unknown", [term.name(r["name"]), t.text("status.unknown.listing", name=r["name"], path=bad)], None))
+                lines.append(("unknown", [term.name(r["name"]), t.text("status.unknown.listing", name=r["name"], path=bad)], None))
             elif r["state"] == "unknown":
-                rows.append(("unknown", [term.name(r["name"]), t.text("status.unknown", name=r["name"])], None))
+                lines.append(("unknown", [term.name(r["name"]), t.text("status.unknown", name=r["name"])], None))
             elif r["since"] is not None:
-                rows.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]] + ".since", name=r["name"], start=r["start"], when=local(r["since"]))], None))
+                lines.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]] + ".since", name=r["name"], start=r["start"], when=local(r["since"]))], None))
             else:
-                rows.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]], name=r["name"], start=r["start"])], None))
-        if rows:
-            t.table(rows, indent=0)
+                lines.append(("fail", [term.name(r["name"]), t.text(LINE[r["state"]], name=r["name"], start=r["start"])], None))
+        if rev is not None and rev["state"] == "ok":
+            lines += revision_lines(t, rev)
+        if lines:
+            t.table(lines, indent=0)
     for name in unchecked:
         t.hint("hint.status.unchecked", name=name, path=plan.shown(path, cmd.env.get("HOME")),
                **cmd.slots())

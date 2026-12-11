@@ -855,8 +855,8 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         # stdlib only, and its command is agentik-spec: no need and no own command
         self.assertNotIn("spec", pub["needs"])
         self.assertNotIn("spec", pub["own_command"])
-        # no status read yet (its describe names the doctor read alone)
-        self.assertNotIn("spec", pub["reads"])
+        # its status read, the revisions waiting for their intake (row hr1-spec-revisions R1)
+        self.assertEqual(pub["reads"]["spec"], ["revisions"])
         self.assertIsNone(tools.page(lib_dir, "spec"))
 
     def test_public_observer_registration_and_workbox_https_uv_update(self):

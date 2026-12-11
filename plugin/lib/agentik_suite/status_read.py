@@ -8,7 +8,9 @@ the rest drawn. The object holds no sentence; the screen says every word (packet
 Two parts more (packet su6-rows-part): `rows`, the hq's rows in flight from `rows --json`, each
 row with a worktree joined to the gate's newest result for that path by one `gate status --repo`
 call a worktree, the calls started together once the rows read answers; and `owner`, the count of
-what waits on the owner from `charter show --json`'s `waits` and the backlog's waiting steps.
+what waits on the owner from `charter show --json`'s `waits` and the backlog's waiting steps. The
+owner part also counts the requirements revisions waiting for their intake, from the spec tool's
+`revisions` read, run in the working folder with no checkout argument (packet hr1-spec-revisions).
 """
 import datetime
 import json
@@ -20,7 +22,8 @@ from . import covers as covering, status, tools
 
 PARTS = ("watchers", "sessions", "gate", "backlog", "runs", "rows", "owner")
 READS = {"sessions": "sessions", "gate": "gate", "backlog": "backlog", "run": "runs",
-         "unattended": "runs", "rows": "rows", "charter": "owner"}
+         "unattended": "runs", "rows": "rows", "charter": "owner",
+         status.SPEC_READ: "owner"}
 LISTED = ("watchers", "sessions", "gate", "runs")  # the parts held against the listing
 WALL = 1.0
 STDERR_MAX = 300
@@ -398,10 +401,15 @@ def _rows(srcs, joins):
     return part
 
 
-def _owner(charters, backlogs):
-    """{state, hands, steps}: the charters' `waits` lines and the backlog's steps waiting on the
-    owner, each a count, or None where its read gave nothing or a shape this does not know."""
-    part = {"state": None, "hands": None, "steps": None}
+def _owner(srcs, backlogs, hand):
+    """{state, hands, steps, revisions}: the charters' `waits` lines, the backlog's steps waiting
+    on the owner and the spec tool's revisions waiting for their intake, each a count, or None
+    where its read gave nothing or a shape this does not know. `srcs` holds the charter's sources
+    and the revisions' apart by name; each waiting revision and each unreadable path joins `hand`
+    (packet hr1-spec-revisions R2)."""
+    part = {"state": None, "hands": None, "steps": None, "revisions": None}
+    charters = [s for s in srcs if s["name"] == "charter"]
+    _revisions(part, [s for s in srcs if s["name"] == status.SPEC_READ], hand)
     read = [s for s in charters if s["answer"] is not None]
     if read:
         pin = Pins(read[0])
@@ -432,6 +440,25 @@ def _owner(charters, backlogs):
                 break
         part["steps"] = steps
     return part
+
+
+def _revisions(part, srcs, hand):
+    read = [s for s in srcs if s["answer"] is not None]
+    if not read:
+        return
+    src = read[0]
+    waiting, unreadable, fields = status.revisions(src["answer"])
+    if fields or src["changed"]:  # a pin failed, or a schema above 1: no count
+        src["changed"] = True
+        src["fields"].extend(f for f in fields if f not in src["fields"])
+        return
+    part["revisions"] = len(waiting)
+    for e in waiting:
+        hand.append({"part": "owner", "kind": "revision_waiting", "name": e["key"],
+                     "remedy": status.intake(e["path"])})
+    for path in unreadable:
+        hand.append({"part": "owner", "kind": "revision_unreadable", "name": status.clean(path, None),
+                     "remedy": status.SPEC_REMEDY})
 
 
 def not_read(parts):
@@ -590,7 +617,7 @@ def compose(cmd, paths, now, ps_text, on_part=None):
         elif name == "rows":
             parts[name] = _rows(ss, joins)
         elif name == "owner":
-            parts[name] = _owner(ss, part_srcs("backlog"))
+            parts[name] = _owner(ss, part_srcs("backlog"), mine)
         else:
             parts[name] = _runs(ss, procs, uid, now, mine)
         for s in ss:
@@ -600,8 +627,12 @@ def compose(cmd, paths, now, ps_text, on_part=None):
             read = any(s["state"] in ("ok", "changed") for s in ss)
             if name == "owner":
                 p = parts[name]
-                state = "not read" if p["hands"] is None and p["steps"] is None else \
-                    "partial" if p["hands"] is None or p["steps"] is None else "ok"
+                # the revisions count weighs only where its read ran, and a read that ran makes
+                # the part read, so the screen says a count it gave none of (hr1-spec-revisions R3)
+                ran = any(s["name"] == status.SPEC_READ and s["state"] != "not installed" for s in ss)
+                halves = [p["hands"], p["steps"]] + ([p["revisions"]] if ran else [])
+                state = "not read" if not ran and all(h is None for h in halves) else \
+                    "partial" if any(h is None for h in halves) else "ok"
             elif mine:
                 state = "hand"
             elif not read:

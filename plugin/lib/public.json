@@ -14,5 +14,6 @@
   "needs": {"relay": ["Go"], "respeak": ["PyYAML"], "observer": ["uv"]},
   "own_command": ["relay", "observer"],
   "reads": {"session": ["gate", "unattended", "charter"], "relay": ["run"],
-            "decisions": ["backlog", "rows"], "agents": ["sessions"]}
+            "decisions": ["backlog", "rows"], "agents": ["sessions"],
+            "spec": ["revisions"]}
 }

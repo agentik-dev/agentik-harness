@@ -4,6 +4,7 @@ format: 2
 # Decisions
 
 <!-- Generated from decisions/ by `agentik decisions render`; never edit this file. -->
+This ledger was released at `decisions/log.jsonl:18`; its statements are in agentik-spec, and `agentik spec statements` prints them.
 
 ## In force
 

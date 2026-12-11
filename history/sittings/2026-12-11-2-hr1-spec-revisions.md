@@ -13,7 +13,7 @@
 - [x] the tests of A2 and A6, red at the pin (230dea7)
 - [x] R1 to R8: public.json's reads, the full read, the screen, the check form, the catalogue; the one test that pinned `reads` (test_suite_plane's spec registration) now pins `spec: [revisions]`; the pin's `status --check` with any watcher raised UnboundLocalError (a local `rows` list), fixed by a rename
 - [x] the remaining tests, A3 to A5 and A7 to A12, 13 tests green under 3.9 and 3.12.7; a revisions read that ran makes the owner part read (partial at least), so the screen draws `not counted` (A4)
-- [ ] R9: two wish-list rows
+- [x] R9: two wish-list rows, n26 and n27, after n25
 - [ ] R10: 0.5.0 and one HANDOFF row, the last commit under `plugin/`
 - [ ] the full check queued through the gate
 
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-R9's two wish-list rows, then R10.
+R10: 0.5.0 and the HANDOFF row, then doclint, hygiene and the gate.
 
 ## Exit
 open

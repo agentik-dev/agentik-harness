@@ -143,7 +143,150 @@ class FullReadTest(SpecRevisionsBase):
         ])
 
 
+    def owner_screen(self, obj):
+        """The owner part as the screen draws it, for this object."""
+        from agentik_suite import status_screen
+        from agentik_term import term
+        out = io.StringIO()
+        t = term.Term(plain=True, env=self.env(), out=out, err=io.StringIO())
+        status_screen.part(t, obj, "owner", {"status": "agentik status"}, every=True)
+        return out.getvalue()
+
+    def test_a3_describe_without_the_read(self):
+        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), reads=())
+        obj = self.full()
+        self.assertIsNone(obj["owner"]["revisions"])
+        self.assertIsNone(self.source(obj, "revisions"))
+        self.assertEqual([h for h in obj["hand"] if h["part"] == "owner"], [])
+        before = dict(obj, owner={k: v for k, v in obj["owner"].items() if k != "revisions"})
+        self.assertEqual(self.owner_screen(obj), self.owner_screen(before))
+        self.assertNotIn("requirements", self.owner_screen(obj))
+
+    def test_a4_waiting_no_list(self):
+        self.spec(json.dumps({"schema": "agentik.spec.status-check/1", "ok": True, "tool": "spec",
+                              "waiting": "auth", "unreadable": []}) + "\n")
+        obj = self.full()
+        self.assertEqual(self.source(obj, "revisions")["state"], "changed")
+        self.assertEqual(self.source(obj, "revisions")["fields"], ["waiting"])
+        self.assertIsNone(obj["owner"]["revisions"])
+        self.assertIn("requirements revisions not counted", self.owner_screen(obj))
+        rc, out, err = self.run_cmd("status")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("requirements revisions not counted", out)
+
+    def test_a5_no_file_for_spec(self):
+        obj = self.full()
+        self.assertEqual(self.source(obj, "revisions")["state"], "not installed")
+        self.assertIsNone(obj["owner"]["revisions"])
+        self.assertNotIn("requirements", self.owner_screen(obj))
+
+    def test_a11_full_read_remedy(self):
+        self.spec(answer([entry("\x1b[31mauth\nx", 3, "/w/\x1b[31m\nreq.md")], ["/w/\x1b[31m\nbad.md"]))
+        rc, out, err = self.run_cmd("status", "--json")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(CONTROL.search(out.rstrip("\n")), repr(out))
+        owner = [h for h in json.loads(out)["hand"] if h["part"] == "owner"]
+        self.assertEqual([h["remedy"] for h in owner], ["agentik spec status --check"] * 2)
+        self.assertIsNone(CONTROL.search(owner[0]["name"] + owner[1]["name"]))
+
+
 class CheckFormTest(SpecRevisionsBase):
+
+    def test_a7_slow_read_returns_inside_the_wall(self):
+        ps = self.watcher()
+        self.spec(answer([entry("auth", 3, "/w/req/auth.md")]), sleep=5)
+        t0 = time.monotonic()
+        rc, out, err = self.check("--ps", ps)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(out.splitlines(), ["✗  demo  demo: not running; start it: demo-start"])
+        with open(self.pids, encoding="utf-8") as fh:
+            pids = [int(p) for p in fh.read().split()]
+        self.assertEqual(len(pids), 2)
+        until = time.monotonic() + 1.0
+        while self.alive(pids) and time.monotonic() < until:
+            time.sleep(0.05)
+        self.assertEqual(self.alive(pids), [])
+
+    @staticmethod
+    def alive(pids):
+        """The pids a listing still shows, a zombie left out."""
+        out = subprocess.run(["ps", "-o", "pid=,stat=", "-p", ",".join(map(str, pids))],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode()
+        return [line for line in out.splitlines() if line.split()[1:2] and not line.split()[1].startswith("Z")]
+
+    def test_a8_a_failed_read_says_nothing(self):
+        one = answer([entry("auth", 3, "/w/req/auth.md")])
+        for text, code, state in ((one, 2, "unreadable"), ("no json here\n", 0, "unreadable"),
+                                  ('{"waiting": "auth", "unreadable": []}\n', 0, "changed")):
+            with self.subTest(state=state, code=code):
+                self.spec(text, code=code)
+                rc, out, err = self.check()
+                self.assertEqual((rc, out), (0, ""), err)
+                rc, obj, _ = self.check_json()
+                self.assertEqual(rc, 0)
+                self.assertEqual(obj["revisions"]["state"], state)
+                self.assertEqual((obj["revisions"]["waiting"], obj["revisions"]["unreadable"]), ([], []))
+        ps = self.watcher()
+        rc, out, err = self.check("--ps", ps)
+        self.assertEqual(rc, 1, err)
+        self.assertEqual(len(out.splitlines()), 1, out)
+
+    def test_a9_argv_fixed(self):
+        self.spec(answer())
+        rc, out, err = self.check()
+        self.assertEqual((rc, out), (0, ""), err)
+        with open(self.log, encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), '["status", "--check", "--json"]\n')
+
+    def test_a10_no_file_for_spec_is_the_pin(self):
+        # measured at main 6efe13f in the same layout
+        self.assertEqual(self.check(), (0, "", ""))
+        rc, obj, out = self.check_json()
+        self.assertEqual((rc, out), (0, '{"schema": "agentik.status/1", "ok": true, "check": true, "watchers": []}\n'))
+        # with a watcher the pin raised (UnboundLocalError on `rows`); the line is su1's
+        ps = self.watcher()
+        rc, out, err = self.check("--ps", ps)
+        self.assertEqual((rc, out), (1, "✗  demo  demo: not running; start it: demo-start\n"), err)
+        rc, obj, _ = self.check_json("--ps", ps)
+        self.assertEqual(rc, 1)
+        self.assertEqual(list(obj), ["schema", "ok", "check", "watchers"])
+
+    def test_a11_control_characters(self):
+        self.spec(answer([entry("\x1b[31mauth\nx", 3, "/w/\x1b[31m\nreq.md")], ["/w/\x1b[31m\nbad.md"]))
+        rc, out, err = self.check()
+        self.assertEqual(rc, 1, err)
+        self.assertIsNone(CONTROL.search(out), repr(out))
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 2, out)
+        for line in lines:
+            self.assertIn("agentik spec status --check", line)
+            self.assertNotIn("spec intake", line)
+        self.assertIn("[31mauthx", lines[0])
+        rc, obj, raw = self.check_json()
+        self.assertEqual(rc, 1)
+        self.assertIsNone(CONTROL.search(raw), repr(raw))
+        self.assertEqual(obj["revisions"]["waiting"][0]["key"], "[31mauthx")
+
+    def test_a12_eight_lines_then_the_rest(self):
+        self.spec(answer([entry("k%02d" % i, i + 1, "/w/req/k%02d.md" % i) for i in range(11)]))
+        rc, out, err = self.check()
+        self.assertEqual(rc, 1, err)
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 9, out)
+        for i, line in enumerate(lines[:8]):
+            self.assertIn("agentik spec intake /w/req/k%02d.md" % i, line)
+        self.assertIn("3 more requirements lines", lines[8])
+        self.assertIn("agentik spec status --check", lines[8])
+
+    def test_quoted_path_and_unreadable_line(self):
+        self.spec(answer([entry("billing", 2.0, "/w/req/bill ing.md")], ["/w/req/broken.md"]))
+        rc, out, err = self.check()
+        self.assertEqual(rc, 1, err)
+        lines = out.splitlines()
+        self.assertIn("revision 2 waits", lines[0])
+        self.assertIn("agentik spec intake '/w/req/bill ing.md'", lines[0])
+        self.assertIn("/w/req/broken.md cannot be read", lines[1])
 
     def test_a6_one_waiting_no_watcher(self):
         self.spec(answer([entry("auth", 3, "/w/req/auth.md")]))

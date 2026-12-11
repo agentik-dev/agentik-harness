@@ -627,10 +627,11 @@ def compose(cmd, paths, now, ps_text, on_part=None):
             read = any(s["state"] in ("ok", "changed") for s in ss)
             if name == "owner":
                 p = parts[name]
-                # the revisions count weighs only where its read ran (hr1-spec-revisions R2)
-                halves = [p["hands"], p["steps"]] + [p["revisions"]] * any(
-                    s["name"] == status.SPEC_READ and s["state"] != "not installed" for s in ss)
-                state = "not read" if all(h is None for h in halves) else \
+                # the revisions count weighs only where its read ran, and a read that ran makes
+                # the part read, so the screen says a count it gave none of (hr1-spec-revisions R3)
+                ran = any(s["name"] == status.SPEC_READ and s["state"] != "not installed" for s in ss)
+                halves = [p["hands"], p["steps"]] + ([p["revisions"]] if ran else [])
+                state = "not read" if not ran and all(h is None for h in halves) else \
                     "partial" if any(h is None for h in halves) else "ok"
             elif mine:
                 state = "hand"

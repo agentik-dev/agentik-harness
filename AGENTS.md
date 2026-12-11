@@ -9,9 +9,7 @@ This repository compiles declarative Agentik preferences (`preferences.yaml`, `.
 <!-- BEGIN GENERATED: decisions -->
 Generated from `decisions/` by `agentik decisions render --into AGENTS.md`; change a rule with `agentik decisions propose`, never by editing this block or `DECISIONS.md`.
 
-- 1.1 A session MUST stage only named paths, never with `git add -A`, `git add -u` or `git commit -a`.
-- 1.2 A session MUST NOT run `git commit --amend`.
-- 1.3 A session MUST NOT run `git push` without the owner's word.
+1. **Commit by explicit path.** Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.
 
 The other ADRs in force, one line each; `agentik decisions show N` reads one.
 

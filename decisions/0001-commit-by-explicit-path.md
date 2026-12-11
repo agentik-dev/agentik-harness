@@ -14,12 +14,7 @@ source: the owner's acceptance of 2026-12-10, hq sitting 2026-12-10-4
 Several sessions and helpers write in one checkout, so a sweeping stage commits another's files, and an amend or an unasked push rewrites or publishes work the owner has not seen. Nothing under `plugin/` or `scripts/` enforces this rule; it binds the session, not the product.
 
 ## Decision
-- 1.1 A session MUST stage only named paths, never with `git add -A`, `git add -u` or `git commit -a`.
-- 1.2 A session MUST NOT run `git commit --amend`.
-- 1.3 A session MUST NOT run `git push` without the owner's word.
+Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.
 
 ## Consequences
 A contributor stages each changed file by its path with `git add <path>`, makes a new commit for each fix, and asks the owner before a push.
-
-## Coverage
-- 1.1 to 1.3: Stage and commit named files only, never `git add -A`, `git add -u`, `git commit -a`, or `--amend`, and never push without the owner's word.

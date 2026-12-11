@@ -75,7 +75,7 @@
 - R10: version 0.5.0 by hand (no `stamp` target), alone in the last commit under `plugin/`; one
   HANDOFF row after the highest.
 
-## 3. Acceptance
+## 3. Interfaces and acceptance
 
 | line | proof |
 |---|---|

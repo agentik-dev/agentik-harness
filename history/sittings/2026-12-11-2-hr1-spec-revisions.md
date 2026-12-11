@@ -15,16 +15,17 @@
 - [x] the remaining tests, A3 to A5 and A7 to A12, 13 tests green under 3.9 and 3.12.7; a revisions read that ran makes the owner part read (partial at least), so the screen draws `not counted` (A4)
 - [x] R9: two wish-list rows, n26 and n27, after n25
 - [x] R10: 0.5.0 (plugin.json and `agentik_harness.VERSION`, as 0.4.9's commit moved both) and HANDOFF row 6, the last commit under `plugin/`
-- [ ] the full check queued through the gate
+- [x] the full check through the gate: 20261211-144555-7119 exit 0 on e95bb7c; queued again on this page's commit
 
 ## Handover
-- none yet
+- decide, owner: the coordinator, consumer the landing: `plugin/lib/agentik_harness/__init__.py` moved to 0.5.0 with plugin.json (test_harness pins describe's version, read from plugin.json, to `VERSION`); the packet's may-touch row does not name it
+- the pin's `status --check` raised UnboundLocalError with any watcher declared; fixed here by a rename (A7 and A10 need the watcher's line)
 
 ## Waits on the owner
 - none
 
 ## Next act
-The full check through the gate.
+The review of the first build.
 
 ## Exit
-open
+closed: R1 to R10 built and committed, 13 new tests green under 3.9 and 3.12, the full check green through the gate

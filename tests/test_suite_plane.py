@@ -163,6 +163,14 @@ class SuitePlaneBase(unittest.TestCase):
         os.chmod(target, 0o755)
         return target
 
+    def plugin_copy(self):
+        """The launcher of a copy of plugin/ in the temp folder, which is no git checkout: run from
+        the repo's own plugin/, an update records the checkout and its sibling agentik-observer."""
+        dest = os.path.join(self.tmp, "plugin")
+        if not os.path.isdir(dest):
+            shutil.copytree(str(REPO_ROOT / "plugin"), dest, ignore=shutil.ignore_patterns("__pycache__"))
+        return os.path.join(dest, "bin", "agentik-harness")
+
     def make_env(self, include_bindir=True, **extra):
         parts = ([self.bindir] if include_bindir else []) + [self.stubs, SYSTEM_PATH]
         env = {
@@ -680,6 +688,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
     def test_source_checkout_refresh_via_sources_json_and_config_yaml(self):
         from agentik_suite.checkouts import record_sources, state_sources_path
+        launcher = self.plugin_copy()  # the repo's checkout and its siblings stay unread
 
         self.make_stub("claude", CLAUDE_STUB)
         self.make_stub(
@@ -689,7 +698,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         )
         # 1. With no sources.json and no config.yaml sources:, update pulls zero git checkouts
         rc_0, out_0, err_0 = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_0, 0, out_0 + err_0)
         upd_0 = json.loads(out_0)
@@ -773,7 +782,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # Dry run shows source pull + reinstall plan
         rc_dry, out_dry, err_dry = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_dry, 0, err_dry)
         dry_steps = json.loads(out_dry)["steps"]
@@ -781,7 +790,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # Real update pulls both clean checkouts and reinstalls observer + harness
         rc_u, out_u, err_u = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_u, 0, out_u + err_u)
         upd = json.loads(out_u)
@@ -801,7 +810,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         with open(cfg_file, "w", encoding="utf-8") as cf:
             cf.write("sources:\n  agentik-harness: %s\n" % h_local)
         rc_c, out_c, err_c = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_c, 0, err_c)
         self.assertTrue(any(s["id"] == "source" and h_local in (s["command"] or "")
@@ -811,7 +820,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         with open(os.path.join(h_local, "DIRTY.txt"), "w", encoding="utf-8") as df:
             df.write("untracked\n")
         rc_dirty, out_dirty, err_dirty = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_dirty, 0, err_dirty)
         self.assertFalse(any(s["id"] == "source" and "pull --ff-only" in (s["command"] or "")
@@ -820,7 +829,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         shutil.rmtree(h_remote)
         rc_off, out_off, err_off = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_off, 0, out_off + err_off)
         self.assertTrue(json.loads(out_off)["ok"])
@@ -852,6 +861,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
     def test_public_observer_registration_and_workbox_https_uv_update(self):
         from agentik_suite import plan, tools
+        launcher = self.plugin_copy()  # the repo's checkout and its siblings stay unread
 
         lib_dir = str(REPO_ROOT / "plugin" / "lib")
         pub = tools.public(lib_dir)
@@ -875,7 +885,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         # 1. With uv present and observer not installed, zero-noun update does not install observer
         self.make_stub("uv", "#!/bin/sh\necho \"$*\" >> \"$HOME/uv_calls.log\"\nexit 0\n")
         rc_0, out_0, err_0 = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_0, 0, err_0)
         https_cmd = "uv tool install --force git+https://github.com/agentik-dev/agentik-observer.git"
@@ -884,7 +894,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         # 2. Explicit noun `update observer` and `update agentik-observer` work even before observer is installed
         for noun in ("observer", "agentik-observer"):
             rc_n, out_n, err_n = self.run_exec(
-                LAUNCHER_SH, "update", noun, "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+                launcher, "update", noun, "--host", "claude", "--dry-run", "--json", AGENTIK_SKIP_SOURCE_PULL=""
             )
             self.assertEqual(rc_n, 0, err_n)
             steps_n = json.loads(out_n)["steps"]
@@ -893,7 +903,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
 
         # 3. Real `update observer --host agy --yes --json` executes anonymous HTTPS uv install
         rc_agy, out_agy, err_agy = self.run_exec(
-            LAUNCHER_SH, "update", "observer", "--host", "agy", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "observer", "--host", "agy", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_agy, 0, out_agy + err_agy)
         upd_agy = json.loads(out_agy)
@@ -906,7 +916,7 @@ class StatusConfigDoctorInboxAndVerbsTest(SuitePlaneBase):
         if os.path.exists(uv_log):
             os.unlink(uv_log)
         rc_all, out_all, err_all = self.run_exec(
-            LAUNCHER_SH, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
+            launcher, "update", "--host", "claude", "--yes", "--json", AGENTIK_SKIP_SOURCE_PULL=""
         )
         self.assertEqual(rc_all, 0, out_all + err_all)
         upd_all = json.loads(out_all)

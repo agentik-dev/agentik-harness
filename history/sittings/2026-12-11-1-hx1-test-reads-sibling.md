@@ -13,7 +13,8 @@
 - [x] reproduced in a scratch layout (a copy named agentik-harness beside an agentik-observer clone with an upstream): step 4 ran `git -C <scratch>/agentik-observer pull --ff-only` and `uv tool install --force <scratch>/agentik-observer`, not the HTTPS install
 - [x] the fix, test only: `plugin_copy()` runs the launcher from a copy of `plugin/` in the test's temp folder, which is no git checkout, so the update records no source checkout outside it; both tests that ran an update with the source pull on use it
 - [x] no version step: `plugin/` is unchanged
-- [x] the full check queued through the gate after the last commit
+- [x] the coordinator's second item: the spec store's files (`SPEC.md`, `spec/*.md`, `spec/log.jsonl`) in `.hygiene-allow` as `sibling`, after the ledger's rows; the tree scan holds 0 hits outside the allowlist
+- [x] the full check queued through the gate after the last commit (first job 20261211-060504-6985 on c1b3997)
 
 ## Handover
 - A small change (suite entry 17): no packet; the record is the coordinator's.

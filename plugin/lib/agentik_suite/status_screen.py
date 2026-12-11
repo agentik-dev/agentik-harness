@@ -14,7 +14,7 @@ import time
 
 PARTS = ("watchers", "sessions", "gate", "backlog", "runs", "rows", "owner")
 SOURCES = {"watchers": (), "sessions": ("sessions",), "gate": ("gate",), "backlog": ("backlog",),
-           "runs": ("unattended", "run"), "rows": ("rows",), "owner": ("charter",)}
+           "runs": ("unattended", "run"), "rows": ("rows",), "owner": ("charter", "revisions")}
 READ = ("ok", "changed")
 STATES = ("ok", "hand", "partial", "not read")  # a part's; only `ok` is read whole
 GAVE_NOTHING = ("timed out", "unreadable", "changed")
@@ -389,13 +389,25 @@ def _rows(t, obj, part, hand, sources, slots):
 
 
 def _owner(t, obj, part, hand, sources, slots):
-    """One line: each half's count, or `not counted`."""
+    """One line: each half's count, or `not counted`; then the requirements revisions waiting for
+    their intake, drawn only where above 0, or `not counted` where a `revisions` source ran and
+    gave no count (packet hr1-spec-revisions R3). An object without the key draws as before."""
     said = []
     for half in ("hands", "steps"):
         n = part.get(half)
         if n is not None and not isinstance(n, int):
             raise Wrong(n)
         said.append(t.text("status.owner.%s.uncounted" % half) if n is None else one(t, "status.owner." + half, n))
+    if "revisions" in part:
+        n = part["revisions"]
+        if n is not None and not isinstance(n, int):
+            raise Wrong(n)
+        ran = any(s.get("name") == "revisions" and s.get("state") not in ("not installed", "not drawn")
+                  for s in sources)
+        if n is None and ran:
+            said.append(t.text("status.owner.revisions.uncounted"))
+        elif n:
+            said.append(one(t, "status.owner.revisions", n))
     return [row(s) for s in said]
 
 

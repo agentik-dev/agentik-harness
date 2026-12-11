@@ -10,8 +10,8 @@
 
 ## Done-ness
 - [x] the packet committed, and its section 3 heading corrected in a second commit
-- [ ] the tests of A2 and A6, red at the pin
-- [ ] R1 to R8: public.json's reads, the full read, the screen, the check form, the catalogue
+- [x] the tests of A2 and A6, red at the pin (230dea7)
+- [x] R1 to R8: public.json's reads, the full read, the screen, the check form, the catalogue; the one test that pinned `reads` (test_suite_plane's spec registration) now pins `spec: [revisions]`; the pin's `status --check` with any watcher raised UnboundLocalError (a local `rows` list), fixed by a rename
 - [ ] the remaining tests, green under 3.9 and 3.12
 - [ ] R9: two wish-list rows
 - [ ] R10: 0.5.0 and one HANDOFF row, the last commit under `plugin/`
@@ -24,7 +24,7 @@
 - none
 
 ## Next act
-The tests of A2 and A6, shown red at the pin.
+The remaining tests, A3 to A5 and A7 to A12.
 
 ## Exit
 open

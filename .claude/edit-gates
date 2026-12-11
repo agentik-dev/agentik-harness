@@ -11,3 +11,5 @@ decisions/archive/*
 SPEC.md
 spec/log.jsonl
 spec/[0-9]*.md
+PREFERENCES.md
+preferences/log.jsonl
